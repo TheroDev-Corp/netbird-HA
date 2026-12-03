@@ -106,7 +106,7 @@ Pin each component with `management.image.digest`, `signal.image.digest` and
 `relay.image.digest` to deploy the exact indexes recorded in the release.
 Chart pulls require package visibility or an `imagePullSecrets` entry. If
 publication stops partway through, check the three registry indexes before
-retrying. The workflow skips an existing index only when its digest matches the CI output; it never replaces a different index.
+retrying. The workflow refuses to replace an existing release tag.
 
 For the local smoke run, build and load the three images into the existing
 one-node kind. Use its isolated kubeconfig.

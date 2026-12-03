@@ -1,8 +1,6 @@
 name: Build NetBird HA containers
 
 on:
-  push:
-    tags: ["ha-images-*"]
   workflow_dispatch:
     inputs:
       publish:
@@ -19,29 +17,28 @@ concurrency:
 
 jobs:
   build:
-    if: github.repository == 'TheroDev-Corp/netbird-HA'
+    if: github.repository == 'TheroDev-Corp/netbird-HA' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
       packages: write
     env:
-      PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+      PUBLISH: ${{ inputs.publish }}
+      VERSION: 0.84.1-ha
       REGISTRY_PATH: ghcr.io/therodev-corp/netbird-ha
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          ref: refs/tags/0.84.1-ha
           persist-credentials: false
       - name: Resolve release version
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^appVersion: "\([^"]*\)"$/\1/p' charts/netbird-ha/Chart.yaml)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ha\.[0-9]+$ ]]
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "ha-images-$version" ]]; then
-            echo "Release tag must be ha-images-$version" >&2
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          test "$(sed -n 's/^appVersion: "\([^"]*\)"$/\1/p' charts/netbird-ha/Chart.yaml)" = "$VERSION"
+          revision=$(git rev-parse HEAD)
+          echo "REVISION=$revision" >> "$GITHUB_ENV"
+          echo "Source: $VERSION ($revision)" >> "$GITHUB_STEP_SUMMARY"
       - uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
         with:
           platforms: arm64
@@ -69,12 +66,15 @@ jobs:
             docker buildx build \
               --file infrastructure_files/ha-release/Dockerfile \
               --platform linux/amd64,linux/arm64 --provenance=false \
-              --build-arg "COMPONENT=$component" --build-arg "VERSION=$VERSION" --build-arg "REVISION=$GITHUB_SHA" \
+              --build-arg "COMPONENT=$component" --build-arg "VERSION=$VERSION" --build-arg "REVISION=$REVISION" \
               --tag "$image" --output "type=oci,dest=$archive" .
             for arch in amd64 arm64; do
               local_image="netbird-ha-$component:check-$arch"
+              docker_archive="$RUNNER_TEMP/netbird-ha-$component-$arch.tar"
               skopeo --override-os linux --override-arch "$arch" copy \
-                "oci-archive:$archive" "docker-daemon:$local_image"
+                "oci-archive:$archive" "docker-archive:$docker_archive:$local_image"
+              docker load --input "$docker_archive"
+              rm "$docker_archive"
               test "$(docker image inspect "$local_image" --format '{{.Os}}/{{.Architecture}}')" = "linux/$arch"
               timeout 45s docker run --rm --network none --platform "linux/$arch" "$local_image" --help >/dev/null
               echo "$component linux/$arch smoke test passed" | tee -a "$GITHUB_STEP_SUMMARY"

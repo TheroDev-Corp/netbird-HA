@@ -15,6 +15,13 @@ jobs:
         with:
           script: |
             const title = context.payload.pull_request.title;
+            if (context.repo.owner === 'TheroDev-Corp' && context.repo.repo === 'netbird-HA') {
+              if (!/^(feat|fix|docs|chore|refactor|ci|test|revert)(\([a-z0-9.-]+\))?: \S/.test(title)) {
+                core.setFailed('Use a conventional title such as feat(ha): add an active-active control plane');
+              }
+              return;
+            }
+
             const allowedTags = [
               'management',
               'client',
