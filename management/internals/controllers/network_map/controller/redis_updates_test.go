@@ -17,6 +17,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/update_channel"
 	"github.com/netbirdio/netbird/management/internals/shared/requestbuffer"
+	"github.com/netbirdio/netbird/management/server/account"
 	"github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/management/networkmap"
@@ -49,7 +50,8 @@ func TestRedisMapInvalidationAndSubscriptionRecovery(t *testing.T) {
 			return nil, errors.New("stop after observing the ACL refresh request")
 		},
 	)
-	c := &Controller{repo: repo, nmdataBuffer: buffer, peersUpdateManager: r.updates}
+	accountBuffer := account.NewMockRequestBuffer(mocks)
+	c := &Controller{repo: repo, nmdataBuffer: buffer, requestBuffer: accountBuffer, peersUpdateManager: r.updates}
 	c.ha.Store(r)
 	subscription, err := r.subscribe(ctx)
 	require.NoError(t, err)
@@ -103,6 +105,7 @@ func TestRedisMapInvalidationAndSubscriptionRecovery(t *testing.T) {
 
 	aclID := uuid.NewString()
 	aclStream := startSession(aclID)
+	accountBuffer.EXPECT().GetAccountWithBackpressure(gomock.Any(), accountID).Return(nil, errors.New("stop after observing the ACL refresh request"))
 	require.NoError(t, r.client.Publish(ctx, mapUpdateChannel,
 		`{"source":"test","account":"`+accountID+`","peers":["`+aclID+`"]}`).Err())
 	select {
@@ -158,7 +161,9 @@ func TestNewManagementStreamReconcilesIndependently(t *testing.T) {
 			return nil, errors.New("injected snapshot failure")
 		},
 	)
-	c := &Controller{repo: repo, nmdataBuffer: buffer, peersUpdateManager: updates}
+	accountBuffer := account.NewMockRequestBuffer(mocks)
+	accountBuffer.EXPECT().GetAccountWithBackpressure(gomock.Any(), accountID).Return(nil, errors.New("injected snapshot failure")).Times(2)
+	c := &Controller{repo: repo, nmdataBuffer: buffer, requestBuffer: accountBuffer, peersUpdateManager: updates}
 	c.ha.Store(r)
 	update := &network_map.UpdateMessage{Update: &proto.SyncResponse{
 		NetworkMap: &proto.NetworkMap{Serial: 9},
