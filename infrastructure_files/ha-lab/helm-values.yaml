@@ -1,0 +1,21 @@
+imageRegistry: netbird-ha-local
+
+secrets:
+  existingSecret: helm-lab-secrets
+
+management:
+  publicURL: http://nb-ha-management.netbird-ha-lab.svc.cluster.local:8080
+  enableSetupPAT: true
+  image: {tag: kind, pullPolicy: Never}
+
+signal:
+  publicURL: http://nb-ha-signal.netbird-ha-lab.svc.cluster.local:10000
+  image: {tag: kind, pullPolicy: Never}
+
+relay:
+  image: {tag: kind, pullPolicy: Never}
+  instances:
+    - publicURL: rel://nb-ha-relay-0.netbird-ha-lab.svc.cluster.local:33080
+      stunURI: stun:nb-ha-relay-0.netbird-ha-lab.svc.cluster.local:3478
+    - publicURL: rel://nb-ha-relay-1.netbird-ha-lab.svc.cluster.local:33080
+      stunURI: stun:nb-ha-relay-1.netbird-ha-lab.svc.cluster.local:3478

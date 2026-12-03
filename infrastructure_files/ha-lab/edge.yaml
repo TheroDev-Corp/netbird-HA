@@ -1,0 +1,144 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge
+spec:
+  selector: {app: edge}
+  ports:
+    - {name: management, port: 8080}
+    - {name: signal, port: 10000}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: edge
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: edge
+rules:
+  - apiGroups: [""]
+    resources: [services, secrets]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: edge
+subjects:
+  - kind: ServiceAccount
+    name: edge
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: edge
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: management-grpc
+  annotations:
+    traefik.ingress.kubernetes.io/service.serversscheme: h2c
+spec:
+  selector: {app: management}
+  ports:
+    - {name: grpc, port: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: management
+  annotations:
+    kubernetes.io/ingress.class: netbird-ha-lab
+    traefik.ingress.kubernetes.io/router.entrypoints: management
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /management.ManagementService
+            pathType: Prefix
+            backend:
+              service:
+                name: management-grpc
+                port: {number: 8080}
+          - path: /management.ProxyService
+            pathType: Prefix
+            backend:
+              service:
+                name: management-grpc
+                port: {number: 8080}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: management-api
+                port: {number: 8080}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: signal-grpc
+  annotations:
+    traefik.ingress.kubernetes.io/service.serversscheme: h2c
+spec:
+  selector: {app: signal}
+  ports:
+    - {name: grpc, port: 10000}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: signal
+  annotations:
+    kubernetes.io/ingress.class: netbird-ha-lab
+    traefik.ingress.kubernetes.io/router.entrypoints: signal
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /signalexchange.SignalExchange
+            pathType: Prefix
+            backend:
+              service:
+                name: signal-grpc
+                port: {number: 10000}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: signal-api
+                port: {number: 10000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: edge
+spec:
+  selector:
+    matchLabels: {app: edge}
+  template:
+    metadata:
+      labels: {app: edge}
+    spec:
+      serviceAccountName: edge
+      containers:
+        - name: traefik
+          image: traefik:v3.5.4
+          args:
+            - --entrypoints.management.address=:8080
+            - --entrypoints.signal.address=:10000
+            - --providers.kubernetesingress=true
+            - --providers.kubernetesingress.namespaces=netbird-ha-lab
+            - --providers.kubernetesingress.ingressclass=netbird-ha-lab
+            - --providers.kubernetesingress.disableclusterscoperesources=true
+            - --accesslog=true
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            periodSeconds: 3

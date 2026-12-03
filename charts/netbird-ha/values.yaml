@@ -1,0 +1,83 @@
+# Images use the chart appVersion unless a component specifies a tag or digest.
+imageRegistry: ghcr.io/therodev-corp
+imagePullSecrets: []
+# Try fully qualified dependency names before the namespace DNS search suffixes.
+dnsNdots: 2
+
+secrets:
+  # Create this Secret in the release namespace before installation.
+  existingSecret: ""
+  keys:
+    postgresDSN: postgres-dsn
+    redisURL: redis-url
+    storeEncryptionKey: store-encryption-key
+    sessionCookieKey: session-cookie-key
+    managementWireGuardKey: management-wireguard-key
+    relayAuthSecret: relay-auth-secret
+
+management:
+  replicas: 2
+  image:
+    repository: netbird-ha-management
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  publicURL: ""
+  # Defaults to publicURL + /oauth2. Preserve your existing issuer during migration.
+  issuer: ""
+  dashboardRedirectURIs: []
+  cliRedirectURIs: ["http://localhost:53000/"]
+  trustedProxyCIDRs: ["127.0.0.1/32", "::1/128"]
+  enableMCP: false
+  enableSetupPAT: false
+  disableGeolocation: true
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  drainSeconds: 5
+
+signal:
+  replicas: 2
+  image:
+    repository: netbird-ha-signal
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Defaults to management.publicURL for a shared Traefik endpoint.
+  publicURL: ""
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+  drainSeconds: 5
+
+relay:
+  image:
+    repository: netbird-ha-relay
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Each instance has its own address and Kubernetes Service.
+  # - publicURL: rels://relay-a.example.com:443
+  #   stunURI: stun:stun-a.example.com:3478
+  # - publicURL: rels://relay-b.example.com:443
+  #   stunURI: stun:stun-b.example.com:3478
+  instances: []
+  # Use a LoadBalancer per instance for external UDP STUN. With ClusterIP,
+  # point stunURI at an independently reachable STUN service or UDP proxy.
+  serviceType: ClusterIP
+  serviceAnnotations: {}
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 512Mi}
+
+traefik:
+  enabled: false
+  entryPoints: [websecure]
+  tlsSecretName: ""
+  annotations: {}
+
+# PDBs cover voluntary eviction of Management and Signal.
+podDisruptionBudget: true
+# Soft spread keeps a one-node lab usable. DoNotSchedule requires two eligible host domains.
+topologySpread: true
+topologySpreadPolicy: ScheduleAnyway

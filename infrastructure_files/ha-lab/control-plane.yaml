@@ -1,0 +1,183 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: management-config
+data:
+  config.yaml: |
+    server:
+      listenAddress: ":8080"
+      exposedAddress: "http://edge.netbird-ha-lab.svc.cluster.local:8080"
+      dataDir: "/var/lib/netbird"
+      disableAnonymousMetrics: true
+      disableGeoliteUpdate: true
+      authSecret: "local-ha-fixture-relay"
+      store:
+        engine: postgres
+        dsn: &dsn "host=postgres port=5432 user=netbird password=local-ha-fixture dbname=netbird sslmode=disable"
+        encryptionKey: &key "NmYyMzAwOGJmYjNjNGZiMjQ4OWY5NDM2OGQxYTBkYWY="
+      activityStore:
+        engine: postgres
+        dsn: *dsn
+      authStore:
+        engine: postgres
+        dsn: *dsn
+      auth:
+        issuer: "http://edge.netbird-ha-lab.svc.cluster.local:8080/oauth2"
+        sessionCookieEncryptionKey: *key
+        localAuthDisabled: false
+        signKeyRefreshEnabled: true
+        dashboardRedirectURIs:
+          - "http://edge.netbird-ha-lab.svc.cluster.local:8080/#callback"
+        cliRedirectURIs:
+          - "http://localhost:53000/"
+      signalUri: "http://edge.netbird-ha-lab.svc.cluster.local:10000"
+      relays:
+        addresses:
+          - "rel://relay-0.relay.netbird-ha-lab.svc.cluster.local:33080"
+          - "rel://relay-1.relay.netbird-ha-lab.svc.cluster.local:33080"
+        secret: "local-ha-fixture-relay"
+      stuns:
+        - uri: "stun:relay-0.relay.netbird-ha-lab.svc.cluster.local:3478"
+        - uri: "stun:relay-1.relay.netbird-ha-lab.svc.cluster.local:3478"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: management
+spec:
+  clusterIP: None
+  selector: {app: management}
+  ports:
+    - {name: app, port: 8080}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: management-api
+spec:
+  selector: {app: management}
+  ports:
+    - {name: app, port: 8080}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: management
+spec:
+  serviceName: management
+  replicas: 0
+  selector:
+    matchLabels: {app: management}
+  template:
+    metadata:
+      labels: {app: management}
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: management
+          image: netbird-ha-local:lab
+          imagePullPolicy: Never
+          command: [/usr/local/bin/combined]
+          args: [--config, /etc/netbird/config.yaml]
+          env:
+            - {name: NB_MANAGEMENT_HA_ENABLED, value: "true"}
+            - name: NB_MANAGEMENT_HA_WIREGUARD_KEY
+              valueFrom:
+                secretKeyRef: {name: lab-management, key: transportKey}
+            - {name: NB_CACHE_REDIS_ADDRESS, value: "redis://redis:6379"}
+            - {name: NB_SETUP_PAT_ENABLED, value: "true"}
+            - {name: NB_DISABLE_GEOLOCATION, value: "true"}
+            - {name: NB_MCP_ENABLED, value: "true"}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8080}
+            periodSeconds: 3
+          volumeMounts:
+            - {name: config, mountPath: /etc/netbird}
+      volumes:
+        - name: config
+          configMap:
+            name: management-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: signal
+spec:
+  clusterIP: None
+  selector: {app: signal}
+  ports:
+    - {name: grpc, port: 10000}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: signal-api
+spec:
+  selector: {app: signal}
+  ports:
+    - {name: grpc, port: 10000}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: signal
+spec:
+  serviceName: signal
+  replicas: 2
+  selector:
+    matchLabels: {app: signal}
+  template:
+    metadata:
+      labels: {app: signal}
+    spec:
+      containers:
+        - name: signal
+          image: netbird-ha-local:lab
+          imagePullPolicy: Never
+          command: [/usr/local/bin/signal]
+          args: [run, --port, "10000"]
+          env:
+            - {name: NB_SIGNAL_REDIS_ADDRESS, value: "redis://redis:6379"}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 10000}
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: relay
+spec:
+  clusterIP: None
+  selector: {app: relay}
+  ports:
+    - {name: websocket, port: 33080}
+    - {name: stun, port: 3478, protocol: UDP}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: relay
+spec:
+  serviceName: relay
+  replicas: 2
+  selector:
+    matchLabels: {app: relay}
+  template:
+    metadata:
+      labels: {app: relay}
+    spec:
+      containers:
+        - name: relay
+          image: netbird-ha-local:lab
+          imagePullPolicy: Never
+          command: [/usr/local/bin/relay]
+          args: [--listen-address, ":33080", --enable-stun]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - {name: NB_EXPOSED_ADDRESS, value: "rel://$(POD_NAME).relay.netbird-ha-lab.svc.cluster.local:33080"}
+            - {name: NB_AUTH_SECRET, value: "local-ha-fixture-relay"}
+          readinessProbe:
+            tcpSocket: {port: 33080}
+            periodSeconds: 3

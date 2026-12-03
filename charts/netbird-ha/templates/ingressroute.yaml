@@ -1,0 +1,61 @@
+{{- if .Values.traefik.enabled }}
+{{- $name := include "netbird-ha.name" . }}
+{{- $management := include "netbird-ha.host" .Values.management.publicURL }}
+{{- $signal := include "netbird-ha.host" (default .Values.management.publicURL .Values.signal.publicURL) }}
+{{- if .Values.traefik.tlsSecretName }}
+{{- if or (not (hasPrefix "https://" .Values.management.publicURL)) (not (hasPrefix "https://" (default .Values.management.publicURL .Values.signal.publicURL))) }}
+{{- fail "Traefik TLS requires https:// Management and Signal public URLs" }}
+{{- end }}
+{{- end }}
+{{- $relayHosts := dict }}
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "netbird-ha.labels" . | nindent 4 }}
+  {{- with .Values.traefik.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  entryPoints: {{ .Values.traefik.entryPoints | toJson }}
+  routes:
+    - kind: Rule
+      match: Host(`{{ $management }}`) && (PathPrefix(`/management.ManagementService/`) || PathPrefix(`/management.ProxyService/`))
+      priority: 100
+      services:
+        - {name: {{ $name }}-management, port: 8080, scheme: h2c, nativeLB: false}
+    - kind: Rule
+      match: Host(`{{ $signal }}`) && PathPrefix(`/signalexchange.SignalExchange/`)
+      priority: 100
+      services:
+        - {name: {{ $name }}-signal, port: 10000, scheme: h2c, nativeLB: false}
+    - kind: Rule
+      match: Host(`{{ $signal }}`) && Path(`/ws-proxy/signal`)
+      priority: 70
+      services:
+        - {name: {{ $name }}-signal, port: 10000, nativeLB: false}
+    - kind: Rule
+      match: Host(`{{ $management }}`) && (PathPrefix(`/api`) || PathPrefix(`/oauth2`) || PathPrefix(`/ws-proxy/`))
+      priority: 50
+      services:
+        - {name: {{ $name }}-management, port: 8080, nativeLB: false}
+    {{- range $index, $instance := .Values.relay.instances }}
+    {{- if and $.Values.traefik.tlsSecretName (not (hasPrefix "rels://" $instance.publicURL)) }}
+    {{- fail "Traefik TLS requires rels:// Relay public URLs" }}
+    {{- end }}
+    {{- $host := include "netbird-ha.host" $instance.publicURL }}
+    {{- if hasKey $relayHosts $host }}{{ fail "Traefik requires a unique hostname per Relay instance" }}{{ end }}
+    {{- $_ := set $relayHosts $host true }}
+    - kind: Rule
+      match: Host(`{{ $host }}`) && PathPrefix(`/relay`)
+      priority: 60
+      services:
+        - {name: {{ $name }}-relay-{{ $index }}, port: 33080, nativeLB: false}
+    {{- end }}
+  {{- with .Values.traefik.tlsSecretName }}
+  tls:
+    secretName: {{ . | quote }}
+  {{- end }}
+{{- end }}
