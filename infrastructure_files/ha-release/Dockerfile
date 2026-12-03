@@ -1,13 +1,16 @@
 # syntax=docker/dockerfile:1
 FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm AS compiled
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-    && rm -rf /var/lib/apt/lists/*
+ARG BUILDARCH
+ARG TARGETARCH
+RUN if [ "$BUILDARCH:$TARGETARCH" = amd64:arm64 ]; then \
+        apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG TARGETOS
-ARG TARGETARCH
 ARG COMPONENT
 ARG VERSION=development
 ARG GOMAXPROCS=2
@@ -16,7 +19,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     set -eu; \
     case "$COMPONENT" in \
         management) package=./combined; export CGO_ENABLED=1; \
-            case "$TARGETARCH" in amd64) export CC=gcc;; arm64) export CC=aarch64-linux-gnu-gcc;; *) exit 1;; esac ;; \
+            case "$BUILDARCH:$TARGETARCH" in amd64:amd64|arm64:arm64) export CC=gcc;; amd64:arm64) export CC=aarch64-linux-gnu-gcc;; *) exit 1;; esac ;; \
         signal|relay) package=./$COMPONENT; export CGO_ENABLED=0 ;; \
         *) echo "Unsupported component: $COMPONENT" >&2; exit 1 ;; \
     esac; \

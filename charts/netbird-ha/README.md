@@ -88,25 +88,24 @@ connections can outlive a control-plane reconnect. The one-node lab does not est
 
 ## Container release
 
-The **Build NetBird HA containers** workflow builds the chart's
-`appVersion` for `linux/amd64` and `linux/arm64`. It builds all three OCI
-archives before the optional publishing step. The initial version is
-`0.84.1-ha` for the following images.
+NetBird HA CI validates pull requests and builds the three images on GitHub's
+Linux amd64 and arm64 runners. It runs the Helm and active-active acceptance
+checks on one kind control-plane node.
+
+Push the exact Git tag from its stable release branch to publish. For
+`0.84.1-ha` the source must be in `release/0.84` and the chart's `appVersion`
+must match the tag. The tag run also runs lint and Linux tests before it
+publishes a multi-platform OCI index for each image.
 
 - `ghcr.io/therodev-corp/netbird-ha-management`
 - `ghcr.io/therodev-corp/netbird-ha-signal`
 - `ghcr.io/therodev-corp/netbird-ha-relay`
 
-Dispatch the Build NetBird HA containers workflow from main. It checks out
-the exact 0.84.1-ha Git tag, which keeps the stable NetBird baseline separate
-from upstream changes on main. Enable publish to push to GHCR. The workflow
-launches each architecture with --help before publishing. It records the OCI index digests
-and requires exactly `linux/amd64` and `linux/arm64` in each published index.
-Pin each component with `management.image.digest`, `signal.image.digest` and
-`relay.image.digest` to deploy the exact indexes recorded in the release.
-Chart pulls require package visibility or an `imagePullSecrets` entry. If
-publication stops partway through, check the three registry indexes before
-retrying. The workflow refuses to replace an existing release tag.
+Use `management.image.digest`, `signal.image.digest` and `relay.image.digest`
+to pin the recorded OCI indexes. Chart pulls require package visibility or
+an `imagePullSecrets` entry. If publication stops partway through, rerun
+failed jobs while the workflow artifacts are retained. The publish job skips
+matching indexes and rejects a conflicting digest.
 
 For the local smoke run, build and load the three images into the existing
 one-node kind. Use its isolated kubeconfig.
