@@ -18,6 +18,7 @@ import (
 	"github.com/netbirdio/netbird/idp/dex"
 	"github.com/netbirdio/netbird/management/server/telemetry"
 	nbjwt "github.com/netbirdio/netbird/shared/auth/jwt"
+	"github.com/netbirdio/netbird/shared/management/status"
 )
 
 const (
@@ -634,6 +635,29 @@ func (m *EmbeddedIdPManager) CreateUserWithPassword(ctx context.Context, email, 
 		Name:  name,
 		ID:    userID,
 	}, nil
+}
+
+// HasSharedCredentials reports whether replicas use the same Dex credential database.
+func (m *EmbeddedIdPManager) HasSharedCredentials() bool {
+	return m.config.Storage.Type == "postgres"
+}
+
+// CreateFirstUserWithPassword creates a bootstrap credential only while shared storage is empty.
+func (m *EmbeddedIdPManager) CreateFirstUserWithPassword(ctx context.Context, email, password, name string) (*UserData, error) {
+	if m.config.LocalAuthDisabled {
+		return nil, fmt.Errorf("local user creation is disabled")
+	}
+	if m.appMetrics != nil {
+		m.appMetrics.IDPMetrics().CountCreateUser()
+	}
+	userID, err := m.provider.CreateFirstPostgresUser(ctx, email, name, password)
+	if errors.Is(err, dex.ErrSetupCompleted) {
+		return nil, status.Errorf(status.PreconditionFailed, "setup already completed")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &UserData{ID: userID, Email: email, Name: name}, nil
 }
 
 // InviteUserByID resends an invitation to a user.

@@ -69,6 +69,7 @@ jobs:
           args: >-
             --timeout=12m
             ./combined/...
+              ./idp/dex/...
             ./management/...
             ./shared/management/...
             ./signal/...
@@ -94,6 +95,11 @@ jobs:
       CI: 'true'
       CGO_ENABLED: '1'
       NETBIRD_STORE_ENGINE: ${{ matrix.store }}
+    services:
+      redis:
+        image: ${{ matrix.store != '' && 'redis:7.4-alpine' || '' }}
+        ports: ['6379/tcp']
+        options: --health-cmd "redis-cli ping" --health-interval 1s --health-timeout 3s --health-retries 30
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -111,6 +117,7 @@ jobs:
             ./management/internals/server/... \
             ./management/internals/shared/grpc/... \
             ./management/internals/modules/mcpapi/... \
+            ./management/server/instance/... \
             | go run ./tools/gotestsummary
       - name: Test Combined, Signal and Relay
         if: matrix.store == ''
@@ -118,6 +125,24 @@ jobs:
           set -o pipefail
           go test -json -race -timeout 12m ./combined/... ./signal/... ./shared/signal/... ./relay/... \
             | go run ./tools/gotestsummary
+      - name: Check rendered MCP discovery routes
+        if: matrix.store == ''
+        run: go test -tags=integration -count=1 -v ./infrastructure_files/ha-lab/chart
+      - name: Test job handoff and private DNS revisions
+        if: matrix.store != ''
+        env:
+          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/ha-store-regressions.log"
+          go test -race -count=1 -v -tags=devcert \
+            -run '^(TestRedisJobHandoffAndUncertainReceipt|TestEmbeddedProxyConnectionAndDNSRevision)$' \
+            ./management/server/job ./management/server/store | tee "$output"
+          grep -F -- '--- PASS: TestRedisJobHandoffAndUncertainReceipt (' "$output"
+          grep -F -- "--- PASS: TestEmbeddedProxyConnectionAndDNSRevision/$NETBIRD_STORE_ENGINE (" "$output"
+      - name: Test concurrent creation of the first Dex user
+        if: matrix.store == 'postgres'
+        run: go test -race -count=1 -v -run '^TestFirstPostgresUser$' ./idp/dex
 
   images:
     needs: source

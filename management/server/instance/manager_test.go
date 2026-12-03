@@ -395,3 +395,26 @@ func TestDefaultManager_ValidateSetupRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedSetupReadsPersistentState(t *testing.T) {
+	db := &mockStore{}
+	provider := &mockIdP{}
+	mgr := newTestManager(provider, db)
+	mgr.createFirstSharedUser = provider.CreateUserWithPassword
+	ctx := t.Context()
+	required, err := mgr.IsSetupRequired(ctx)
+	require.NoError(t, err)
+	require.True(t, required, "empty shared storage must offer setup")
+	provider.users = map[string][]*idp.UserData{"": {{ID: "owner"}}}
+	required, err = mgr.IsSetupRequired(ctx)
+	require.NoError(t, err)
+	require.False(t, required, "a credential committed by another process must close setup")
+	provider.users = nil
+	provider.getAllAccountsErr = errors.New("Dex unavailable")
+	required, err = mgr.IsSetupRequired(ctx)
+	require.Error(t, err)
+	require.False(t, required, "an unavailable IdP must not enable setup")
+	db.err = errors.New("account store unavailable")
+	_, err = mgr.CreateOwnerUser(ctx, "admin@example.invalid", "fixture-password", "Owner")
+	require.ErrorContains(t, err, "account store unavailable")
+}

@@ -150,6 +150,24 @@ k create secret generic helm-lab-secrets \
 
 helm upgrade --install nb-ha "$chart" -n "$namespace" -f "$lab/helm-values.yaml" --wait --timeout 4m
 check_release
+forward nb-ha-management-0 8080
+setup_a="127.0.0.1:$port"
+(
+    forward_pid=
+    trap stop_forward EXIT
+    forward nb-ha-management-1 8080
+    setup_b="127.0.0.1:$port"
+    (
+        forward_pid=
+        trap stop_forward EXIT
+        pg_pod=$(k get pods -l app=postgres -o jsonpath='{.items[0].metadata.name}')
+        forward "$pg_pod" 5432
+        NB_HA_STAGE=fresh-setup NB_HA_MANAGEMENT_A="$setup_a" NB_HA_MANAGEMENT_B="$setup_b" \
+            NB_HA_SETUP_POSTGRES="127.0.0.1:$port" \
+            go test -p "${GOMAXPROCS:-2}" -count=1 -v -run '^TestFreshSetupAcrossManagementPods$' "./$lab"
+    )
+)
+stop_forward
 cp "$tmp/key-0" "$tmp/key-original"
 echo "Installed two Management, two Signal and two independently addressed Relay pods"
 

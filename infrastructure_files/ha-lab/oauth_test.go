@@ -43,7 +43,14 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 
 	a := config(t, "NB_HA_MANAGEMENT_A")
 	b := config(t, "NB_HA_MANAGEMENT_B")
-	issuer, err := url.Parse(labIssuer)
+	token := signInThroughDex(t, ctx, labIssuer, a, b, labEmail, labPassword)
+	_, err := rest.NewWithBearerToken("http://"+b, token).Peers.List(ctx)
+	require.NoError(t, err, "Management B rejected a Bearer token issued by A")
+}
+
+func signInThroughDex(t *testing.T, ctx context.Context, issuerURL, a, b, email, password string) string {
+	t.Helper()
+	issuer, err := url.Parse(issuerURL)
 	require.NoError(t, err)
 	jar, err := cookiejar.New(nil)
 	require.NoError(t, err)
@@ -82,7 +89,7 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 		return res
 	}
 
-	discovery := get(labIssuer + "/.well-known/openid-configuration")
+	discovery := get(issuerURL + "/.well-known/openid-configuration")
 	defer discovery.Body.Close()
 	require.Equal(t, http.StatusOK, discovery.StatusCode)
 	var meta struct {
@@ -112,7 +119,7 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 			// The browser already has the transaction state and cookies from A.
 			// Submit credentials on B and redeem the code on A using the same issuer.
 			browser.Transport = bTransport
-			redirect := post(action.String(), url.Values{"login": {labEmail}, "password": {labPassword}})
+			redirect := post(action.String(), url.Values{"login": {email}, "password": {password}})
 			_ = redirect.Body.Close()
 			location, err := redirect.Location()
 			require.NoError(t, err, "Dex submitted form did not redirect (HTTP %d)", redirect.StatusCode)
@@ -134,9 +141,7 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 			require.Equal(t, http.StatusOK, token.StatusCode)
 			require.NoError(t, decodeErr)
 			require.NotEmpty(t, result.AccessToken, "replica A did not exchange the code issued by B")
-			_, err = rest.NewWithBearerToken("http://"+b, result.AccessToken).Peers.List(ctx)
-			require.NoError(t, err, "Management B rejected a Bearer token issued by A")
-			return
+			return result.AccessToken
 		}
 		matches := localConnector.FindStringSubmatch(string(body))
 		require.Len(t, matches, 2, "Dex did not provide the local connector")
@@ -145,4 +150,5 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 		pageURL = link.String()
 	}
 	t.Fatal("Dex did not reach its password form")
+	return ""
 }

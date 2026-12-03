@@ -41,6 +41,15 @@ spec:
       priority: 50
       services:
         - {name: {{ $name }}-management, port: 8080, nativeLB: false}
+    {{- if .Values.management.enableMCP }}
+    {{- range $path := list "/.well-known/oauth-protected-resource/api/mcp" "/.well-known/oauth-authorization-server/api/mcp/auth" "/.well-known/openid-configuration/api/mcp/auth" }}
+    - kind: Rule
+      match: Host(`{{ $management }}`) && Path(`{{ $path }}`)
+      priority: 50
+      services:
+        - {name: {{ $name }}-management, port: 8080, nativeLB: false}
+    {{- end }}
+    {{- end }}
     {{- range $index, $instance := .Values.relay.instances }}
     {{- if and $.Values.traefik.tlsSecretName (not (hasPrefix "rels://" $instance.publicURL)) }}
     {{- fail "Traefik TLS requires rels:// Relay public URLs" }}
