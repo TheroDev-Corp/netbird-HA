@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main, 'release/**']
-    tags: ['*-ha']
+    tags: ['*-ha', '*-ha.*']
 
 permissions:
   contents: read
@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/^appVersion: "\([^"]*\)"$/\1/p' charts/netbird-ha/Chart.yaml)
           revision=$(git rev-parse HEAD)
-          [[ "$version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+-ha$ ]]
+          [[ "$version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+-ha(\.[1-9][0-9]*)?$ ]]
           release_branch="release/${BASH_REMATCH[1]}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" == "$version" ]]
