@@ -184,7 +184,12 @@ func TestManagementInPlace(t *testing.T) {
 		}
 		require.Equal(t, 1, successes, "one-off key must have exactly one successful registration")
 	case "degraded":
-		require.NoError(t, enroll(ctx, edge, newPeerKey(t), "ha-during-disruption", data.SetupKey))
+		started := time.Now()
+		key, err := publicKey(ctx, edge)
+		require.NoError(t, err, "GetServerKey through Traefik after scale-down")
+		t.Logf("degraded GetServerKey completed in %s", time.Since(started))
+		require.NoError(t, enrollWithServerKey(ctx, edge, key, newPeerKey(t), "ha-during-disruption", data.SetupKey),
+			"Login through Traefik after scale-down")
 		t.Log("fresh GetServerKey and Login RPCs succeeded through the stable endpoint with one replica")
 		return
 	case "post-rollout", "rollback":

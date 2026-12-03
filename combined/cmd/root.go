@@ -826,7 +826,7 @@ func logEnvVars() {
 			value := os.Getenv(key)
 			keyLower := strings.ToLower(key)
 			switch {
-			case key == mgmtServer.ManagementHAWireGuardKeyEnv:
+			case key == mgmtServer.ManagementHAWireGuardKeyEnv || strings.HasSuffix(key, "_REDIS_ADDRESS"):
 				value = "****"
 			case strings.Contains(keyLower, "secret") || strings.Contains(keyLower, "key") || strings.Contains(keyLower, "password"):
 				value = maskSecret(value)

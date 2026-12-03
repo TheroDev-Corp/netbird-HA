@@ -70,7 +70,11 @@ verify_fresh_tunnel() {
     k wait --for=delete pod/management-1 pod/signal-1 --timeout=90s
     forward NB_HA_EDGE deployment/edge 8080
     export NB_HA_MANAGEMENT_A="$NB_HA_EDGE"
-    run_stage degraded
+    if ! run_stage degraded; then
+        k get endpointslice -l kubernetes.io/service-name=management-grpc -o wide >&2 || true
+        k logs deployment/edge --since=90s | grep -E '/management.ManagementService/(GetServerKey|Login) ' >&2 || true
+        return 1
+    fi
 
     k get deployment/client-a -o json | python3 -c '
 import json, sys
