@@ -4,19 +4,22 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/update_channel"
-	"github.com/netbirdio/netbird/management/server/account"
+	"github.com/netbirdio/netbird/management/internals/shared/requestbuffer"
 	"github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/types"
+	"github.com/netbirdio/netbird/shared/management/networkmap"
 	"github.com/netbirdio/netbird/shared/management/proto"
 )
 
@@ -31,13 +34,22 @@ func TestRedisMapInvalidationAndSubscriptionRecovery(t *testing.T) {
 	defer cancel()
 	mocks := gomock.NewController(t)
 	repo := NewMockRepository(mocks)
-	requestBuffer := account.NewMockRequestBuffer(mocks)
 	r := &redisMapUpdates{
 		client: redis.NewClient(options), instance: uuid.NewString(),
 		updates: update_channel.NewPeersUpdateManager(nil),
 	}
 	defer r.client.Close()
-	c := &Controller{repo: repo, requestBuffer: requestBuffer, peersUpdateManager: r.updates}
+	aclReceived := make(chan string, 1)
+	buffer := requestbuffer.NewSerialized(ctx, "test network map buffer", 0,
+		func(fetchCtx context.Context, accountID string) (*networkmap.NetworkMapData, error) {
+			select {
+			case aclReceived <- accountID:
+			case <-fetchCtx.Done():
+			}
+			return nil, errors.New("stop after observing the ACL refresh request")
+		},
+	)
+	c := &Controller{repo: repo, nmdataBuffer: buffer, peersUpdateManager: r.updates}
 	c.ha.Store(r)
 	subscription, err := r.subscribe(ctx)
 	require.NoError(t, err)
@@ -91,17 +103,11 @@ func TestRedisMapInvalidationAndSubscriptionRecovery(t *testing.T) {
 
 	aclID := uuid.NewString()
 	aclStream := startSession(aclID)
-	aclReceived := make(chan struct{})
-	requestBuffer.EXPECT().GetAccountWithBackpressure(gomock.Any(), accountID).DoAndReturn(
-		func(context.Context, string) (*types.Account, error) {
-			close(aclReceived)
-			return nil, errors.New("stop after observing the ACL refresh request")
-		},
-	)
 	require.NoError(t, r.client.Publish(ctx, mapUpdateChannel,
 		`{"source":"test","account":"`+accountID+`","peers":["`+aclID+`"]}`).Err())
 	select {
-	case <-aclReceived:
+	case refreshedAccountID := <-aclReceived:
+		require.Equal(t, accountID, refreshedAccountID)
 	case <-ctx.Done():
 		t.Fatal("Redis did not trigger a normal map refresh while PostgreSQL polling was disabled")
 	}
@@ -134,18 +140,26 @@ func TestRedisMapInvalidationAndSubscriptionRecovery(t *testing.T) {
 	c.receiveMapUpdate(ctx, r, `{"source":"test","account":"`+accountID+`","peers":["`+freshID+`"],"disconnect":true}`)
 	_, _, active := r.updates.HAPendingMap(freshID, fresh)
 	require.True(t, active)
+	require.Empty(t, aclReceived, "terminal events must not fetch a regular network map")
 }
 
 func TestNewManagementStreamReconcilesIndependently(t *testing.T) {
 	const accountID, peerID = "account", "peer"
 	mocks := gomock.NewController(t)
 	repo := NewMockRepository(mocks)
-	requestBuffer := account.NewMockRequestBuffer(mocks)
 	updates := update_channel.NewPeersUpdateManager(nil)
 	r := &redisMapUpdates{updates: updates}
-	c := &Controller{repo: repo, requestBuffer: requestBuffer, peersUpdateManager: updates}
-	c.ha.Store(r)
 	ctx := t.Context()
+	var fetches atomic.Int32
+	buffer := requestbuffer.NewSerialized(ctx, "test network map buffer", 0,
+		func(_ context.Context, key string) (*networkmap.NetworkMapData, error) {
+			assert.Equal(t, accountID, key)
+			fetches.Add(1)
+			return nil, errors.New("injected snapshot failure")
+		},
+	)
+	c := &Controller{repo: repo, nmdataBuffer: buffer, peersUpdateManager: updates}
+	c.ha.Store(r)
 	update := &network_map.UpdateMessage{Update: &proto.SyncResponse{
 		NetworkMap: &proto.NetworkMap{Serial: 9},
 	}}
@@ -167,14 +181,14 @@ func TestNewManagementStreamReconcilesIndependently(t *testing.T) {
 	// and registered its channel after the first stream caught up.
 	second := updates.CreateHAChannel(ctx, peerID)
 	c.TrackHASyncSession(accountID, peerID, 2, 8, 0, second)
-	for range 2 {
+	for attempt := int32(1); attempt <= 2; attempt++ {
 		expectRead(2)
-		requestBuffer.EXPECT().GetAccountWithBackpressure(gomock.Any(), accountID).
-			Return(nil, errors.New("injected snapshot failure"))
 		c.reconcileMapUpdates(ctx, r)
+		require.Equal(t, attempt, fetches.Load())
 	}
 	updates.SendUpdate(ctx, peerID, update)
 	expectRead(2)
 	c.reconcileMapUpdates(ctx, r)
 	require.Same(t, update, <-second)
+	require.EqualValues(t, 2, fetches.Load(), "a current map needs no further fetch")
 }
