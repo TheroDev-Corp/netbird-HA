@@ -11,9 +11,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/eko/gocache/lib/v4/cache"
 	"github.com/eko/gocache/lib/v4/store"
 	log "github.com/sirupsen/logrus"
+
+	nbcache "github.com/netbirdio/netbird/management/server/cache"
 )
 
 type tokenMetadata struct {
@@ -24,16 +25,16 @@ type tokenMetadata struct {
 }
 
 // OneTimeTokenStore manages single-use authentication tokens for proxy-to-management RPC.
-// Supports both in-memory and Redis storage via NB_IDP_CACHE_REDIS_ADDRESS env var.
+// Supports both in-memory and Redis storage via NB_CACHE_REDIS_ADDRESS.
 type OneTimeTokenStore struct {
-	cache *cache.Cache[string]
+	cache nbcache.Store
 	ctx   context.Context
 }
 
 // NewOneTimeTokenStore creates a token store using the provided shared cache store.
-func NewOneTimeTokenStore(ctx context.Context, cacheStore store.StoreInterface) *OneTimeTokenStore {
+func NewOneTimeTokenStore(ctx context.Context, cacheStore nbcache.Store) *OneTimeTokenStore {
 	return &OneTimeTokenStore{
-		cache: cache.New[string](cacheStore),
+		cache: cacheStore,
 		ctx:   ctx,
 	}
 }
@@ -87,8 +88,9 @@ func (s *OneTimeTokenStore) GenerateToken(accountID, serviceID string, ttl time.
 func (s *OneTimeTokenStore) ValidateAndConsume(token, accountID, serviceID string) error {
 	hashedToken := hashToken(token)
 
-	metadataJSON, err := s.cache.Get(s.ctx, hashedToken)
-	if err != nil {
+	value, err := s.cache.Get(s.ctx, hashedToken)
+	metadataJSON, ok := value.(string)
+	if err != nil || !ok {
 		log.Warnf("Token validation failed: token not found (proxy: %s, account: %s)", serviceID, accountID)
 		return fmt.Errorf("invalid token")
 	}
@@ -114,8 +116,11 @@ func (s *OneTimeTokenStore) ValidateAndConsume(token, accountID, serviceID strin
 		return fmt.Errorf("service ID mismatch")
 	}
 
-	if err := s.cache.Delete(s.ctx, hashedToken); err != nil {
-		log.Warnf("Token deletion warning (proxy: %s, account: %s): %v", serviceID, accountID, err)
+	// Validate first so a mismatched account or service cannot burn the token.
+	// Use a single atomic consume so concurrent valid requests have one winner.
+	consumed, found, err := s.cache.GetDel(s.ctx, hashedToken)
+	if err != nil || !found || consumed != metadataJSON {
+		return fmt.Errorf("invalid token")
 	}
 
 	log.Infof("Token validated and consumed for proxy %s in account %s", serviceID, accountID)

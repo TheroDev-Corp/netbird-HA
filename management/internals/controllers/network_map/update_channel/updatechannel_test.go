@@ -139,3 +139,40 @@ func TestCloseSessionChannel(t *testing.T) {
 		assert.False(t, open, "registered channel must be closed")
 	})
 }
+
+func TestHAChannelOverflowFencesOnlySaturatedStream(t *testing.T) {
+	manager := NewPeersUpdateManager(nil)
+	const peer = "slow-peer"
+	session := manager.CreateHAChannel(t.Context(), peer)
+	other := manager.CreateHAChannel(t.Context(), "healthy-peer")
+	defer manager.CloseChannel(t.Context(), "healthy-peer")
+	mapUpdate := &network_map.UpdateMessage{Update: &proto.SyncResponse{
+		NetworkMapEnvelope: &proto.NetworkMapEnvelope{Payload: &proto.NetworkMapEnvelope_Full{
+			Full: &proto.NetworkMapComponentsFull{Serial: 2},
+		}},
+	}}
+	for range cap(session) {
+		manager.SendUpdate(t.Context(), peer, mapUpdate)
+	}
+	serial, queued, active := manager.HAPendingMap(peer, session)
+	require.Equal(t, uint64(2), serial)
+	require.True(t, queued && active)
+	manager.SendUpdate(t.Context(), peer, mapUpdate)
+	select {
+	case _, ok := <-session:
+		require.False(t, ok, "overflow must discard stale queued updates and end the slow stream")
+	default:
+		t.Fatal("overflow left the stream connected")
+	}
+
+	require.NotContains(t, manager.haChannels, peer, "overflow must free the session metadata")
+	_, _, active = manager.HAPendingMap("healthy-peer", other)
+	require.True(t, active)
+	newSession := manager.CreateHAChannel(t.Context(), peer)
+	manager.TerminateHAChannel(t.Context(), peer, session, nil)
+	_, queued, active = manager.HAPendingMap(peer, newSession)
+	require.False(t, queued, "replacement stream must get its own catch-up")
+	require.True(t, active)
+	manager.CloseSessionChannel(t.Context(), peer, newSession)
+	require.NotContains(t, manager.haChannels, peer, "normal disconnect must free the session metadata")
+}

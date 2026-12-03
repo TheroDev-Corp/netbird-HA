@@ -346,6 +346,16 @@ func (s *Server) Sync(req *proto.EncryptedMessage, srv proto.ManagementService_S
 		return err
 	}
 
+	if tracker, ok := s.networkMapController.(interface {
+		TrackHASyncSession(string, string, int64, uint64, int64, chan *network_map.UpdateMessage)
+	}); ok {
+		var serial uint64
+		if netMap != nil && netMap.Network != nil {
+			serial = netMap.Network.CurrentSerial()
+		}
+		tracker.TrackHASyncSession(accountID, peer.ID, syncStart.UnixNano(), serial, dnsFwdPort, updates)
+	}
+
 	if err = s.accountManager.CheckPeerMaySync(ctx, accountID, peerKey.String(), settings); err != nil {
 		log.WithContext(ctx).Debugf("peer %s may no longer sync after connecting: %v", peerKey.String(), err)
 		s.syncSem.Add(-1)

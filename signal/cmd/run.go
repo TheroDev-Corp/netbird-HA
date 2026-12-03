@@ -139,7 +139,7 @@ var (
 			defer srv.Stop()
 			proto.RegisterSignalExchangeServer(grpcServer, srv)
 
-			grpcRootHandler := grpcHandlerFunc(grpcServer, metricsServer.Meter)
+			grpcRootHandler := grpcHandlerFunc(grpcServer, metricsServer.Meter, srv.Ready)
 
 			var certListener net.Listener
 			switch {
@@ -313,11 +313,17 @@ func startServerWithCertManager(certManager *autocert.Manager, grpcRootHandler h
 	return httpListener, nil
 }
 
-func grpcHandlerFunc(grpcServer *grpc.Server, meter metric.Meter) http.Handler {
+func grpcHandlerFunc(grpcServer *grpc.Server, meter metric.Meter, ready func(context.Context) bool) http.Handler {
 	wsProxy := wsproxyserver.New(grpcServer, wsproxyserver.WithOTelMeter(meter))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/readyz":
+			if !ready(r.Context()) {
+				http.Error(w, "Signal is not ready", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case wsproxy.ProxyPath + wsproxy.SignalComponent:
 			wsProxy.Handler().ServeHTTP(w, r)
 		default:

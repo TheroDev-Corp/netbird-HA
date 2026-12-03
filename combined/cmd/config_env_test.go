@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	mgmtServer "github.com/netbirdio/netbird/management/internals/server"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/shared/peerauth"
 )
@@ -260,6 +261,18 @@ func TestLogEnvVarsMasksRelayAndStoreSecrets(t *testing.T) {
 	assert.NotContains(t, out, key, "logEnvVars must not include the store encryption key")
 	assert.Contains(t, out, maskSecret(secret), "logEnvVars should mask the relay auth secret")
 	assert.Contains(t, out, maskSecret(key), "logEnvVars should mask the store encryption key")
+}
+
+func TestLogEnvVarsFullyRedactsManagementHAWireGuardKey(t *testing.T) {
+	keyEnv := mgmtServer.ManagementHAWireGuardKeyEnv
+	const privateKey = "private-wireguard-transport-key"
+	t.Setenv(keyEnv, privateKey)
+
+	buf := captureLogOutput(t)
+	logEnvVars()
+
+	assert.Contains(t, buf.String(), keyEnv+"=****")
+	assert.NotContains(t, buf.String(), keyEnv+"="+privateKey[:4])
 }
 
 func captureLogOutput(t *testing.T) *bytes.Buffer {

@@ -14,6 +14,8 @@ const (
 	// MessageTypeControlConfig represents control/config updates (tokens, peer expiration)
 	// These updates should not be dropped as they contain time-sensitive information
 	MessageTypeControlConfig
+	// MessageTypeTerminal clears the client map before ending its Sync stream.
+	MessageTypeTerminal
 )
 
 type UpdateMessage struct {
