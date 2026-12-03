@@ -90,8 +90,10 @@ sys.stdout.buffer.write(key)
         stop_forward
     done
     cmp "$tmp/key-0" "$tmp/key-1"
+    k rollout status statefulset/nb-ha-relay --timeout=90s
     for index in 0 1; do
-        k rollout status "deployment/nb-ha-relay-$index" --timeout=90s
+        test "$(k get endpointslice -l "kubernetes.io/service-name=nb-ha-relay-$index" \
+            -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.targetRef.name}{end}')" = "nb-ha-relay-$index"
     done
 }
 
@@ -151,12 +153,24 @@ check_release
 cp "$tmp/key-0" "$tmp/key-original"
 echo "Installed two Management, two Signal and two independently addressed Relay pods"
 
-# A Helm upgrade changes both pod templates and exercises their rollout strategies.
+# Observe every status transition from this resource version, including during Helm's wait.
+relay_version=$(k get statefulset nb-ha-relay -o jsonpath='{.metadata.resourceVersion}')
+old_uids=$(k get pods -l app.kubernetes.io/component=relay -o jsonpath='{.items[*].metadata.uid}')
 helm upgrade nb-ha "$chart" -n "$namespace" -f "$lab/helm-values.yaml" \
-    --set management.drainSeconds=6 --set signal.drainSeconds=6 --wait --timeout 4m
+    --set management.drainSeconds=6 --set signal.drainSeconds=6 --set relay.image.pullPolicy=IfNotPresent --wait --timeout 4m
 k rollout status statefulset/nb-ha-management --timeout=90s
 k rollout status deployment/nb-ha-signal --timeout=90s
 check_release
+relay_version_path="/apis/apps/v1/namespaces/$namespace/statefulsets?watch=1&fieldSelector=metadata.name%3Dnb-ha-relay&resourceVersion=$relay_version&timeoutSeconds=2"
+k get --raw "$relay_version_path" | python3 -c '
+import json, sys
+counts = [json.loads(line)["object"]["status"].get("readyReplicas", 0) for line in sys.stdin if line.strip()]
+assert counts and min(counts) == 1 and counts[-1] == 2, counts
+'
+new_uids=$(k get pods -l app.kubernetes.io/component=relay -o jsonpath='{.items[*].metadata.uid}')
+for uid in $old_uids; do
+    case " $new_uids " in *" $uid "*) echo "Relay pod was not replaced" >&2; exit 1 ;; esac
+done
 cmp "$tmp/key-original" "$tmp/key-0"
 echo "Helm rolling upgrade preserved the shared Management transport key"
 helm uninstall nb-ha -n "$namespace" --wait --timeout 2m

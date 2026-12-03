@@ -1,0 +1,21 @@
+{{- $name := include "netbird-ha.name" . }}
+{{- range $index, $instance := .Values.relay.instances }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-relay-{{ $index }}
+  labels:
+    {{- include "netbird-ha.labels" $ | nindent 4 }}
+  {{- with mergeOverwrite (deepCopy $.Values.relay.serviceAnnotations) (default dict $instance.serviceAnnotations) }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $.Values.relay.serviceType }}
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ $name }}-relay-{{ $index }}
+  ports:
+    - {name: relay, port: 33080, targetPort: relay}
+    - {name: stun, port: 3478, targetPort: stun, protocol: UDP}
+{{- end }}

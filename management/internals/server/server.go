@@ -222,6 +222,16 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 			return err
 		}
 		s.OnStop(stop)
+		stopProxy, err := s.ReverseProxyGRPCServer().StartMappingUpdates(srvCtx, address, s.Store().IsProxySessionCurrent)
+		if err != nil {
+			return err
+		}
+		s.OnStop(stopProxy)
+		stopJobs, err := s.JobManager().StartRedisDelivery(srvCtx, address)
+		if err != nil {
+			return err
+		}
+		s.OnStop(stopJobs)
 	}
 	s.EphemeralManager().LoadInitialPeers(srvCtx)
 

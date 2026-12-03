@@ -1,19 +1,22 @@
 {{- $name := include "netbird-ha.name" . }}
-{{- range $index, $instance := .Values.relay.instances }}
-{{- $component := printf "relay-%d" $index }}
+{{- $component := "relay" }}
 {{- $workload := dict "root" $ "component" $component }}
 {{- $image := include "netbird-ha.image" (dict "root" $ "image" $.Values.relay.image) }}
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $name }}-{{ $component }}
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "netbird-ha.labels" $ | nindent 4 }}
 spec:
-  replicas: 1
-  strategy:
-    type: Recreate
+  replicas: {{ len .Values.relay.instances }}
+  serviceName: {{ $name }}-relay-headless
+  podManagementPolicy: OrderedReady
+  minReadySeconds: 5
   selector:
     matchLabels:
       {{- include "netbird-ha.selector" $workload | nindent 6 }}
@@ -43,11 +46,21 @@ spec:
         - name: relay
           image: {{ $image | quote }}
           imagePullPolicy: {{ $.Values.relay.image.pullPolicy }}
-          args: [--listen-address, ":33080", --enable-stun, --log-file, console]
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              shift "${POD_NAME##*-}"
+              export NB_EXPOSED_ADDRESS="$1"
+              exec /usr/local/bin/netbird --listen-address :33080 --enable-stun --log-file console
+            - relay
+            {{- range .Values.relay.instances }}
+            - {{ .publicURL | quote }}
+            {{- end }}
           securityContext:
             {{- include "netbird-ha.containerSecurity" $ | nindent 12 }}
           env:
-            - {name: NB_EXPOSED_ADDRESS, value: {{ $instance.publicURL | quote }}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {apiVersion: v1, fieldPath: metadata.name}}
             {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_AUTH_SECRET" "key" "relayAuthSecret") | nindent 12 }}
           ports:
             - {name: relay, containerPort: 33080}
@@ -61,18 +74,15 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $name }}-{{ $component }}
+  name: {{ $name }}-relay-headless
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "netbird-ha.labels" $ | nindent 4 }}
-  {{- with mergeOverwrite (deepCopy $.Values.relay.serviceAnnotations) (default dict $instance.serviceAnnotations) }}
-  annotations:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
 spec:
-  type: {{ $.Values.relay.serviceType }}
+  clusterIP: None
   selector:
     {{- include "netbird-ha.selector" $workload | nindent 4 }}
   ports:
     - {name: relay, port: 33080, targetPort: relay}
-    - {name: stun, port: 3478, targetPort: stun, protocol: UDP}
-{{- end }}

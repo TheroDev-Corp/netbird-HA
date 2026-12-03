@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
+	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/types"
@@ -2096,4 +2098,85 @@ func TestSqlStore_LegacyPeerLastSeenBackfilled(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, peer.Status.Connected)
 	assert.True(t, time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC).Equal(peer.Status.LastSeen.UTC()), "LastSeen = %v", peer.Status.LastSeen)
+}
+
+func TestEmbeddedProxyConnectionAndDNSRevision(t *testing.T) {
+	runTestForAllEngines(t, "../testdata/extended-store.sql", func(t *testing.T, s Store) {
+		ctx := t.Context()
+		const accountID = peerConnectionAccountID
+		const peerID = "dns-proxy"
+		const observer = "dns-reader"
+		const cluster = "proxy.example.test"
+		addPeerConnectionTestPeers(t, s, peerID, observer)
+		require.NoError(t, s.AddPeerToAllGroup(ctx, accountID, observer))
+		group, err := s.GetGroupByName(ctx, LockingStrengthNone, accountID, types.GroupAllName)
+		require.NoError(t, err)
+		require.NoError(t, s.CreateService(ctx, &rpservice.Service{ID: "private-dns", AccountID: accountID, Domain: "app." + cluster, ProxyCluster: cluster, Enabled: true, Private: true, AccessGroups: []string{group.ID}}))
+		p, err := s.GetPeerByID(ctx, LockingStrengthNone, accountID, peerID)
+		require.NoError(t, err)
+		p.ProxyMeta = nbpeer.ProxyMeta{Embedded: true, Cluster: cluster}
+		require.NoError(t, s.SavePeer(ctx, accountID, p))
+		require.NoError(t, s.RegisterInstance(ctx, "owner", "one"))
+		read := func(tx Store, connected bool) uint64 {
+			t.Helper()
+			p, err := tx.GetPeerByID(ctx, LockingStrengthNone, accountID, peerID)
+			require.NoError(t, err)
+			require.Equal(t, connected, p.Status.Connected, "private DNS input must match the connection")
+			n, err := tx.GetAccountNetwork(ctx, LockingStrengthNone, accountID)
+			require.NoError(t, err)
+			return n.CurrentSerial()
+		}
+		assertDNS := func(connected bool) {
+			t.Helper()
+			account, err := s.GetAccount(ctx, accountID)
+			require.NoError(t, err)
+			zones := account.SynthesizePrivateServiceZones(observer)
+			var addresses []string
+			for _, zone := range zones {
+				for _, record := range zone.Records {
+					if record.Name == "app."+cluster+"." {
+						addresses = append(addresses, record.RData)
+					}
+				}
+			}
+			if connected {
+				require.Equal(t, []string{p.IP.String()}, addresses, "private A record must point at the connected proxy")
+			} else {
+				require.Empty(t, addresses, "disconnected proxy must leave no private A record")
+			}
+		}
+		before := read(s, false)
+		assertDNS(false)
+		rolledBack := errors.New("roll back connection and DNS revision")
+		err = s.ExecuteInTransaction(ctx, func(tx Store) error {
+			applied, err := tx.ConnectPeer(ctx, accountID, peerID, "owner", 100)
+			require.NoError(t, err)
+			require.True(t, applied, "first connection wins")
+			require.Greater(t, read(tx, true), before, "a reader of the connected state must see its revision")
+			return rolledBack
+		})
+		require.Error(t, err)
+		require.Equal(t, before, read(s, false), "rolling back must undo both changes")
+		applied, err := s.ConnectPeer(ctx, accountID, peerID, "owner", 100)
+		require.NoError(t, err)
+		require.True(t, applied, "rolled back session did not claim the connection")
+		connected := read(s, true)
+		assertDNS(true)
+		require.Greater(t, connected, before, "connect advances private DNS")
+		require.NoError(t, s.ReleaseInstance(ctx, "owner"))
+		released := read(s, false)
+		assertDNS(false)
+		require.Greater(t, released, connected, "clean instance shutdown advances private DNS")
+		require.NoError(t, s.RegisterInstance(ctx, "owner2", "two"))
+		require.NoError(t, s.ReRegisterPeers(ctx, "owner2", []types.PeerSession{{AccountID: accountID, PeerID: peerID, SessionStartedAt: 100}}))
+		restored := read(s, true)
+		assertDNS(true)
+		require.Greater(t, restored, released, "re-registering must restore private DNS")
+		stamp := ageInstance(t, s, "owner2", nbpeer.InstanceStaleAfter+time.Minute)
+		count, err := s.SweepInstanceChunk(ctx, "owner2", stamp, 10)
+		require.NoError(t, err)
+		require.Equal(t, 1, count, "release one stale connection")
+		assertDNS(false)
+		require.Greater(t, read(s, false), restored, "sweeping a dead owner advances private DNS")
+	})
 }

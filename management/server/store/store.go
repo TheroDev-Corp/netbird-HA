@@ -312,6 +312,8 @@ type Store interface {
 	CreatePeerJob(ctx context.Context, job *types.Job) error
 	CompletePeerJob(ctx context.Context, job *types.Job) error
 	GetPeerJobByID(ctx context.Context, accountID, jobID string) (*types.Job, error)
+	ExpirePendingPeerJobs(ctx context.Context, before time.Time) error
+	HasPendingPeerJob(ctx context.Context, accountID, peerID string) (bool, error)
 	GetPeerJobs(ctx context.Context, accountID, peerID string) ([]*types.Job, error)
 	MarkPendingJobsAsFailed(ctx context.Context, accountID, peerID, jobID, reason string) error
 	MarkAllPendingJobsAsFailed(ctx context.Context, accountID, peerID, reason string) error
@@ -356,6 +358,7 @@ type Store interface {
 	DeleteServiceTargets(ctx context.Context, accountID string, serviceID string) error
 
 	SaveProxy(ctx context.Context, proxy *proxy.Proxy) error
+	IsProxySessionCurrent(ctx context.Context, proxyID, sessionID string) (bool, error)
 	DisconnectProxy(ctx context.Context, proxyID, sessionID string) error
 	UpdateProxyHeartbeat(ctx context.Context, p *proxy.Proxy) error
 	GetActiveProxyClusterAddresses(ctx context.Context) ([]string, error)

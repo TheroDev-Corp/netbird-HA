@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -95,6 +96,7 @@ type ProxyServiceServer struct {
 
 	// Map of connected proxies: proxy_id -> proxy connection
 	connectedProxies sync.Map
+	mappingUpdates   atomic.Pointer[redisMappingUpdates]
 
 	// Manager for access logs
 	accessLogManager accesslogs.Manager
@@ -210,10 +212,12 @@ type proxyConnection struct {
 	stream       proto.ProxyService_GetMappingUpdateServer
 	// syncStream is set when the proxy connected via SyncMappings.
 	// When non-nil, the sender goroutine uses this instead of stream.
-	syncStream proto.ProxyService_SyncMappingsServer
-	sendChan   chan *proto.GetMappingUpdateResponse
-	ctx        context.Context
-	cancel     context.CancelFunc
+	syncStream      proto.ProxyService_SyncMappingsServer
+	refreshMappings chan struct{}
+	sentMappings    map[string]*proto.ProxyMapping
+	sendChan        chan *proto.GetMappingUpdateResponse
+	ctx             context.Context
+	cancel          context.CancelFunc
 }
 
 func enforceAccountScope(ctx context.Context, requestAccountID string) error {
@@ -587,6 +591,9 @@ func (s *ProxyServiceServer) registerProxyConnection(ctx context.Context, params
 	connSeed.tokenID = tokenID
 	connSeed.capabilities = params.capabilities
 	connSeed.sendChan = make(chan *proto.GetMappingUpdateResponse, 100)
+	if s.mappingUpdates.Load() != nil {
+		connSeed.refreshMappings = make(chan struct{}, 1)
+	}
 	connSeed.ctx = connCtx
 	connSeed.cancel = cancel
 
@@ -616,6 +623,9 @@ func (s *ProxyServiceServer) registerProxyConnection(ctx context.Context, params
 	s.supersedePriorConnection(params.proxyID, sessionID)
 
 	s.connectedProxies.Store(params.proxyID, connSeed)
+	if u := s.mappingUpdates.Load(); u != nil {
+		u.notify(ctx, "session:"+params.proxyID)
+	}
 	if err := s.proxyController.RegisterProxyToCluster(ctx, params.address, params.proxyID); err != nil {
 		log.WithContext(ctx).Warnf("Failed to register proxy %s in cluster: %v", params.proxyID, err)
 	}
@@ -727,6 +737,9 @@ func (s *ProxyServiceServer) sendSnapshotSync(ctx context.Context, conn *proxyCo
 		return err
 	}
 
+	if conn.refreshMappings != nil {
+		conn.sentMappings = indexMappings(mappings)
+	}
 	for i := 0; i < len(mappings); i += s.snapshotBatchSize {
 		end := i + s.snapshotBatchSize
 		if end > len(mappings) {
@@ -847,6 +860,9 @@ func (s *ProxyServiceServer) sendSnapshot(ctx context.Context, conn *proxyConnec
 
 	// Send mappings in batches to reduce per-message gRPC overhead while
 	// staying well within the default 4 MB message size limit.
+	if conn.refreshMappings != nil {
+		conn.sentMappings = indexMappings(mappings)
+	}
 	for i := 0; i < len(mappings); i += s.snapshotBatchSize {
 		end := i + s.snapshotBatchSize
 		if end > len(mappings) {
@@ -879,6 +895,15 @@ func (s *ProxyServiceServer) sendSnapshot(ctx context.Context, conn *proxyConnec
 }
 
 func (s *ProxyServiceServer) snapshotServiceMappings(ctx context.Context, conn *proxyConnection) ([]*proto.ProxyMapping, error) {
+	if u := s.mappingUpdates.Load(); u != nil {
+		current, err := u.sessionCurrent(ctx, conn.proxyID, conn.sessionID)
+		if err != nil {
+			return nil, fmt.Errorf("verify proxy session: %w", err)
+		}
+		if !current {
+			return nil, status.Error(codes.Canceled, "proxy session superseded")
+		}
+	}
 	var services []*rpservice.Service
 	var err error
 	if conn.accountID != nil {
@@ -962,6 +987,12 @@ func isStreamClosed(err error) bool {
 // When conn.syncStream is set the message is sent as SyncMappingsResponse;
 // otherwise the legacy GetMappingUpdateResponse stream is used.
 func (s *ProxyServiceServer) sender(conn *proxyConnection, errChan chan<- error) {
+	if conn.refreshMappings != nil {
+		if err := s.sendMappingChanges(conn); err != nil {
+			errChan <- err
+		}
+		return
+	}
 	for {
 		select {
 		case resp := <-conn.sendChan:
@@ -1141,6 +1172,10 @@ func (s *ProxyServiceServer) GetConnectedProxyURLs() []string {
 // For create/update operations a unique one-time auth token is generated per
 // proxy so that every replica can independently authenticate with management.
 func (s *ProxyServiceServer) SendServiceUpdateToCluster(ctx context.Context, update *proto.ProxyMapping, clusterAddr string) {
+	if updates := s.mappingUpdates.Load(); updates != nil {
+		updates.notify(ctx, "cluster:"+clusterAddr)
+		return
+	}
 	updateResponse := &proto.GetMappingUpdateResponse{
 		Mapping: []*proto.ProxyMapping{update},
 	}

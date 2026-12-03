@@ -1,8 +1,8 @@
 # NetBird Community HA
 
 The chart installs two Management replicas, two Signal replicas and one
-workload and Service for each independently addressed Relay. Management uses
-the Combined binary in Management-only mode. The configured remote Signal,
+StatefulSet for the independently addressed Relay pods. Each Relay has its own
+Service. Management uses the Combined binary in Management-only mode. The remote Signal,
 Relay and STUN addresses disable the embedded instances.
 
 ## Configure an installation
@@ -58,8 +58,9 @@ native gRPC, and routes the WebSocket fallback separately. The optional
 IngressRoute carries Management API and embedded Dex paths, leaving the
 dashboard root to the existing dashboard route.
 
-Relay instances use individual stable Services. Preserve their order when
-changing values because the workload and Service names use the list index.
+The Relay StatefulSet upgrades one pod at a time. Clients using a restarting
+Relay can reconnect to another advertised address. Preserve the order of Relay
+instances when changing values because pod and Service names use the list index.
 With `relay.serviceType: LoadBalancer`, point each STUN address at its matching
 external UDP Service. Set per-instance `serviceAnnotations` where the load
 balancer controller needs a specific address or DNS setting. With ClusterIP, provide a separate reachable STUN service
@@ -80,6 +81,32 @@ rollback. Stock Management generates a new transport key on startup. A client
 with a cached key must fetch the current key again across the initial cutover.
 The earlier rehearsal covered Community 0.84.1. A deployment starting from
 0.83.2 needs its own migration rehearsal before switching production traffic.
+
+### Upgrading an earlier HA chart with one Deployment per Relay
+
+Stage the new Relay pods before Helm removes the old Deployments. The example
+uses release `nb-ha`, namespace `netbird` and two existing Relay addresses.
+Use the release's existing values, image credentials and address order. Include
+every Relay index when switching Services.
+
+```sh
+set -eu
+helm template nb-ha charts/netbird-ha -n netbird -f production-values.yaml \
+  --show-only templates/relay.yaml | kubectl -n netbird apply --server-side --field-manager=helm -f -
+kubectl -n netbird rollout status statefulset/nb-ha-relay --timeout=5m
+for i in 0 1; do
+  name="nb-ha-relay-$i"
+  kubectl -n netbird patch service "$name" --type=json \
+    -p="[{\"op\":\"replace\",\"path\":\"/spec/selector\",\"value\":{\"statefulset.kubernetes.io/pod-name\":\"$name\"}}]"
+  kubectl -n netbird wait endpointslice -l "kubernetes.io/service-name=$name" \
+    --for="jsonpath={.endpoints[?(@.conditions.ready==true)].targetRef.name}=$name" --timeout=90s
+done
+helm upgrade nb-ha charts/netbird-ha -n netbird -f production-values.yaml --wait
+```
+
+During the switch, each Service keeps its external address. Until the final
+Helm upgrade, the old Deployments remain available if an address needs to
+switch back to its original selector.
 
 Management uses an ordered StatefulSet so the first replica can finish initial
 PostgreSQL schema creation before the second starts. Signal uses a rolling

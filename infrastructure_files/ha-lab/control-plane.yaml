@@ -72,7 +72,7 @@ spec:
     metadata:
       labels: {app: management}
     spec:
-      terminationGracePeriodSeconds: 20
+      terminationGracePeriodSeconds: 25
       containers:
         - name: management
           image: netbird-ha-local:lab
@@ -88,6 +88,11 @@ spec:
             - {name: NB_SETUP_PAT_ENABLED, value: "true"}
             - {name: NB_DISABLE_GEOLOCATION, value: "true"}
             - {name: NB_MCP_ENABLED, value: "true"}
+          # Keep established gRPC streams alive while Traefik removes the terminating endpoint.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
           readinessProbe:
             httpGet: {path: /readyz, port: 8080}
             periodSeconds: 3
@@ -138,6 +143,11 @@ spec:
           args: [run, --port, "10000"]
           env:
             - {name: NB_SIGNAL_REDIS_ADDRESS, value: "redis://redis:6379"}
+          # Keep established gRPC streams alive while Traefik removes the terminating endpoint.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
           readinessProbe:
             httpGet: {path: /readyz, port: 10000}
             periodSeconds: 3

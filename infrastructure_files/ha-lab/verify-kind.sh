@@ -66,14 +66,20 @@ run_stage() {
 
 verify_fresh_tunnel() {
     target=$1
-    k scale statefulset/management statefulset/signal --replicas=1
-    k wait --for=delete pod/management-1 pod/signal-1 --timeout=90s
-    forward NB_HA_EDGE deployment/edge 8080
-    export NB_HA_MANAGEMENT_A="$NB_HA_EDGE"
-    if ! run_stage degraded; then
-        k get endpointslice -l kubernetes.io/service-name=management-grpc -o wide >&2 || true
-        k logs deployment/edge --since=90s | grep -E '/management.ManagementService/(GetServerKey|Login) ' >&2 || true
-        return 1
+    component=$2
+    if [ "$component" = relay ]; then
+        k scale statefulset/relay --replicas=1
+        k wait --for=delete pod/relay-1 --timeout=90s
+    else
+        k scale statefulset/management statefulset/signal --replicas=1
+        k wait --for=delete pod/management-1 pod/signal-1 --timeout=90s
+        forward NB_HA_EDGE deployment/edge 8080
+        export NB_HA_MANAGEMENT_A="$NB_HA_EDGE"
+        if ! run_stage degraded; then
+            k get endpointslice -l kubernetes.io/service-name=management-grpc -o wide >&2 || true
+            k logs deployment/edge --since=90s | grep -E '/management.ManagementService/(GetServerKey|Login) ' >&2 || true
+            return 1
+        fi
     fi
 
     k get deployment/client-a -o json | python3 -c '
@@ -87,8 +93,13 @@ print(json.dumps({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"client-fr
     k exec pod/client-fresh -c probe -- touch "$fresh_marker"
     for _ in $(seq 1 15); do
         if k exec pod/client-fresh -c probe -- /usr/local/bin/dataplane watch "$target:18080" "$fresh_marker"; then
-            echo "Fresh NetBird peer established a tunnel with one Management and one Signal replica"
+            echo "Fresh NetBird peer established a tunnel during $component disruption"
             k delete pod/client-fresh --timeout=75s
+            if [ "$component" = relay ]; then
+                k scale statefulset/relay --replicas=2
+                k rollout status statefulset/relay --timeout=120s
+                return
+            fi
             k scale statefulset/management statefulset/signal --replicas=2
             k rollout status statefulset/management --timeout=120s
             k rollout status statefulset/signal --timeout=120s
@@ -140,7 +151,7 @@ run_tunnel() {
     fi
 
     if [ "$expected" = P2P ]; then
-        verify_fresh_tunnel "$target"
+        verify_fresh_tunnel "$target" control-plane
     fi
     k rollout restart statefulset/management statefulset/signal
     for resource in statefulset/management statefulset/signal; do
@@ -155,6 +166,9 @@ run_tunnel() {
         exit "$result"
     fi
     echo "$expected TCP stayed open during rollout ($(grep -c '^sample=' "$logs") heartbeats)"
+    if [ "$expected" = Relayed ]; then
+        verify_fresh_tunnel "$target" relay
+    fi
 }
 
 umask 077
