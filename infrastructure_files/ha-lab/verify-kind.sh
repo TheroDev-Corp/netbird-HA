@@ -91,9 +91,12 @@ print(json.dumps({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"client-fr
     k wait --for=condition=Ready pod/client-fresh --timeout=90s
     fresh_marker=/tmp/ha-fresh-tunnel-done
     k exec pod/client-fresh -c probe -- touch "$fresh_marker"
-    for _ in $(seq 1 15); do
+    # A released peer can spend 30s dialing a lost relay before retrying.
+    started=$(date +%s)
+    deadline=$((started + 90))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
         if k exec pod/client-fresh -c probe -- /usr/local/bin/dataplane watch "$target:18080" "$fresh_marker"; then
-            echo "Fresh NetBird peer established a tunnel during $component disruption"
+            echo "Fresh NetBird peer reached $target:18080 in $(($(date +%s) - started))s during $component disruption"
             k delete pod/client-fresh --timeout=75s
             if [ "$component" = relay ]; then
                 k scale statefulset/relay --replicas=2
@@ -108,6 +111,7 @@ print(json.dumps({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"client-fr
         sleep 1
     done
     k exec pod/client-fresh -c peer -- netbird status --detail || true
+    k exec deployment/client-b -c peer -- netbird status --detail || true
     echo 'Fresh NetBird peer could not establish a tunnel during replica disruption' >&2
     exit 1
 }
