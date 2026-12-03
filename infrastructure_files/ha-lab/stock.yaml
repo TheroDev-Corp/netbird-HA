@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: management, slot: stock}
+  template:
+    metadata:
+      labels: {app: management, slot: stock}
+    spec:
+      containers:
+        - name: management
+          image: ghcr.io/netbirdio/netbird-server:0.84.1
+          args: [--config, /etc/netbird/config.yaml]
+          env:
+            - {name: NB_SETUP_PAT_ENABLED, value: "true"}
+            - {name: NB_DISABLE_GEOLOCATION, value: "true"}
+          readinessProbe:
+            httpGet: {path: /api/instance, port: 8080}
+            periodSeconds: 3
+          volumeMounts:
+            - {name: config, mountPath: /etc/netbird}
+      volumes:
+        - name: config
+          configMap:
+            name: management-config

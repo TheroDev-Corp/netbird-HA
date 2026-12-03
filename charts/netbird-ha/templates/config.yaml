@@ -1,0 +1,78 @@
+{{- $name := include "netbird-ha.name" . -}}
+{{- $url := required "Set management.publicURL" .Values.management.publicURL | trimSuffix "/" -}}
+{{- $signal := default $url .Values.signal.publicURL | trimSuffix "/" -}}
+{{- $authority := `([A-Za-z0-9][A-Za-z0-9.-]*|\[[A-Fa-f0-9:]+\])(:[0-9]+)?` -}}
+{{- if not (regexMatch (printf "^https?://%s$" $authority) $url) -}}{{ fail "management.publicURL must be an HTTP(S) origin" }}{{- end -}}
+{{- if not (regexMatch (printf "^https?://%s$" $authority) $signal) -}}{{ fail "signal.publicURL must be an HTTP(S) origin" }}{{- end -}}
+{{- if lt (len .Values.relay.instances) 2 -}}{{ fail "Set at least two relay.instances with distinct public addresses" }}{{- end -}}
+{{- $seen := dict -}}
+{{- $addresses := list -}}
+{{- range $instance := .Values.relay.instances -}}
+{{- if not (regexMatch (printf "^rels?://%s$" $authority) $instance.publicURL) -}}{{ fail "Each Relay publicURL must be a rel:// or rels:// origin" }}{{- end -}}
+{{- if not (regexMatch (printf "^stuns?:%s$" $authority) $instance.stunURI) -}}{{ fail "Each Relay instance needs a stun: or stuns: URI" }}{{- end -}}
+{{- if hasKey $seen $instance.publicURL -}}{{ fail "Relay publicURL must be unique" }}{{- end -}}
+{{- $_ := set $seen $instance.publicURL true -}}
+{{- $addresses = append $addresses $instance.publicURL -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-management
+  labels:
+    {{- include "netbird-ha.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    server:
+      listenAddress: ":8080"
+      exposedAddress: {{ $url | quote }}
+      dataDir: "/var/lib/netbird"
+      disableAnonymousMetrics: true
+      disableGeoliteUpdate: {{ .Values.management.disableGeolocation }}
+      signalUri: {{ $signal | quote }}
+      reverseProxy:
+        trustedHTTPProxies: {{ .Values.management.trustedProxyCIDRs | toJson }}
+        trustedPeers: {{ .Values.management.trustedProxyCIDRs | toJson }}
+      store:
+        engine: postgres
+        dsn: @POSTGRES_DSN@
+        encryptionKey: @STORE_ENCRYPTION_KEY@
+      activityStore:
+        engine: postgres
+        dsn: @POSTGRES_DSN@
+      accessLogStore:
+        engine: postgres
+        dsn: @POSTGRES_DSN@
+      authStore:
+        engine: postgres
+        dsn: @POSTGRES_DSN@
+      auth:
+        issuer: {{ default (printf "%s/oauth2" $url) .Values.management.issuer | quote }}
+        signKeyRefreshEnabled: true
+        sessionCookieEncryptionKey: @SESSION_COOKIE_KEY@
+        dashboardRedirectURIs: {{ default (list (printf "%s/#callback" $url) (printf "%s/#silent-callback" $url)) .Values.management.dashboardRedirectURIs | toJson }}
+        cliRedirectURIs: {{ .Values.management.cliRedirectURIs | toJson }}
+      relays:
+        addresses: {{ $addresses | toJson }}
+        secret: @RELAY_AUTH_SECRET@
+      stuns:
+        {{- range .Values.relay.instances }}
+        - uri: {{ .stunURI | quote }}
+        {{- end }}
+  render.sh: |
+    set -eu
+    umask 077
+    awk '
+      BEGIN { quote = sprintf("%c", 39) }
+      /^[[:space:]]+[[:alnum:]]+: @[A-Z_]+@$/ {
+        name = substr($NF, 2, length($NF) - 2)
+        value = ENVIRON[name]
+        if (value == "" || value ~ /[[:cntrl:]]/) {
+          print "Invalid secret value for " name > "/dev/stderr"
+          exit 1
+        }
+        gsub(quote, quote quote, value)
+        print substr($0, 1, length($0) - length($NF)) quote value quote
+        next
+      }
+      { print }
+    ' /template/config.yaml > /config/config.yaml

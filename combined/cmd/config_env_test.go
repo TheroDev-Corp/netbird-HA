@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	mgmtServer "github.com/netbirdio/netbird/management/internals/server"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/shared/peerauth"
 )
@@ -260,6 +261,34 @@ func TestLogEnvVarsMasksRelayAndStoreSecrets(t *testing.T) {
 	assert.NotContains(t, out, key, "logEnvVars must not include the store encryption key")
 	assert.Contains(t, out, maskSecret(secret), "logEnvVars should mask the relay auth secret")
 	assert.Contains(t, out, maskSecret(key), "logEnvVars should mask the store encryption key")
+}
+
+func TestLogEnvVarsFullyRedactsManagementHAWireGuardKey(t *testing.T) {
+	keyEnv := mgmtServer.ManagementHAWireGuardKeyEnv
+	const privateKey = "private-wireguard-transport-key"
+	t.Setenv(keyEnv, privateKey)
+
+	buf := captureLogOutput(t)
+	logEnvVars()
+
+	assert.Contains(t, buf.String(), keyEnv+"=****")
+	assert.NotContains(t, buf.String(), keyEnv+"="+privateKey[:4])
+}
+
+func TestLogEnvVarsRedactsRedisAddress(t *testing.T) {
+	const password = "redis-log-test-password"
+	envs := []string{"NB_CACHE_REDIS_ADDRESS", "NB_IDP_CACHE_REDIS_ADDRESS", "NB_SIGNAL_REDIS_ADDRESS"}
+	for _, env := range envs {
+		t.Setenv(env, "redis://default:"+password+"@redis:6379/0")
+	}
+
+	buf := captureLogOutput(t)
+	logEnvVars()
+
+	for _, env := range envs {
+		assert.Contains(t, buf.String(), env+"=****", "show that Redis is configured")
+	}
+	assert.NotContains(t, buf.String(), password, "Redis credentials must stay out of logs")
 }
 
 func captureLogOutput(t *testing.T) *bytes.Buffer {

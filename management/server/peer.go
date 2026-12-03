@@ -108,9 +108,7 @@ func (am *DefaultAccountManager) markPeerConnected(ctx context.Context, peerPubK
 		return err
 	}
 
-	updated, err := am.writePeerStatus(ctx, accountID, peer, func() (bool, error) {
-		return am.peerLiveness.Connect(ctx, accountID, peer.ID, sessionStartedAt)
-	})
+	updated, err := am.peerLiveness.Connect(ctx, accountID, peer.ID, sessionStartedAt)
 	if err != nil {
 		am.metrics.AccountManagerMetrics().CountPeerStatusUpdate(telemetry.PeerStatusConnect, telemetry.PeerStatusError)
 		return err
@@ -139,20 +137,6 @@ func (am *DefaultAccountManager) markPeerConnected(ctx context.Context, peerPubK
 	}
 
 	return nil
-}
-
-// writePeerStatus runs a peer connection write. The connection state of an embedded
-// proxy peer is part of the network map, so for those peers the account network serial is
-// incremented first: a failed increment leaves the connection state unchanged, and a
-// write that then does not apply only costs a redundant map recompute. The write runs
-// outside any transaction because the controller must not be called while one is open.
-func (am *DefaultAccountManager) writePeerStatus(ctx context.Context, accountID string, peer *nbpeer.Peer, write func() (bool, error)) (bool, error) {
-	if peer.ProxyMeta.Embedded {
-		if err := am.Store.IncrementNetworkSerial(ctx, accountID); err != nil {
-			return false, fmt.Errorf("increment network serial: %w", err)
-		}
-	}
-	return write()
 }
 
 // schedulePeerExpirations arms the account's login/inactivity expiration
@@ -194,9 +178,7 @@ func (am *DefaultAccountManager) MarkPeerDisconnected(ctx context.Context, peerP
 		return err
 	}
 
-	updated, err := am.writePeerStatus(ctx, accountID, peer, func() (bool, error) {
-		return am.peerLiveness.Disconnect(ctx, accountID, peer.ID, sessionStartedAt)
-	})
+	updated, err := am.peerLiveness.Disconnect(ctx, accountID, peer.ID, sessionStartedAt)
 	if err != nil {
 		am.metrics.AccountManagerMetrics().CountPeerStatusUpdate(telemetry.PeerStatusDisconnect, telemetry.PeerStatusError)
 		return err
@@ -447,6 +429,16 @@ func (am *DefaultAccountManager) CreatePeerJob(ctx context.Context, accountID, p
 	meetMinVer, err := version.MeetsMinVersion(remoteJobsMinVer, p.Meta.WtVersion)
 	if !version.IsDevelopmentVersion(p.Meta.WtVersion) && (!meetMinVer || err != nil) {
 		return status.Errorf(status.PreconditionFailed, "peer version %s does not meet the minimum required version %s for remote jobs", p.Meta.WtVersion, remoteJobsMinVer)
+	}
+
+	if am.jobManager.UsesRedisDelivery() {
+		if err := am.jobManager.Dispatch(ctx, job); err != nil {
+			return err
+		}
+		am.StoreEvent(ctx, userID, p.ID, accountID, activity.JobCreatedByUser, map[string]any{
+			"for_peer_name": p.Name, "job_type": job.Workload.Type,
+		})
+		return nil
 	}
 
 	if !am.jobManager.IsPeerConnected(peerID) {

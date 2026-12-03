@@ -228,12 +228,26 @@ func (s *Server) Job(srv proto.ManagementService_JobServer) error {
 		return status.Errorf(codes.Unauthenticated, "peer is not registered")
 	}
 
-	s.startResponseReceiver(ctx, srv)
-
-	updates := s.jobManager.CreateJobChannel(ctx, accountID, peer.ID)
+	updates, err := s.jobManager.OpenStream(ctx, accountID, peer.ID)
+	if err != nil {
+		return err
+	}
+	s.startResponseReceiver(ctx, srv, updates, peerKey)
 	log.WithContext(ctx).Debugf("Job: took %v", time.Since(reqStart))
 
-	return s.sendJobsLoop(ctx, accountID, peerKey, peer, updates, srv)
+	if !s.jobManager.UsesRedisDelivery() {
+		return s.sendJobsLoop(ctx, accountID, peerKey, peer, updates, srv)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.sendJobsLoop(ctx, accountID, peerKey, peer, updates, srv) }()
+	select {
+	case err := <-done:
+		return err
+	case <-updates.Done():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Sync validates the existence of a connecting peer, sends an initial state (all available for the connecting peers) and
@@ -346,6 +360,16 @@ func (s *Server) Sync(req *proto.EncryptedMessage, srv proto.ManagementService_S
 		return err
 	}
 
+	if tracker, ok := s.networkMapController.(interface {
+		TrackHASyncSession(string, string, int64, uint64, int64, chan *network_map.UpdateMessage)
+	}); ok {
+		var serial uint64
+		if netMap != nil && netMap.Network != nil {
+			serial = netMap.Network.CurrentSerial()
+		}
+		tracker.TrackHASyncSession(accountID, peer.ID, syncStart.UnixNano(), serial, dnsFwdPort, updates)
+	}
+
 	if err = s.accountManager.CheckPeerMaySync(ctx, accountID, peerKey.String(), settings); err != nil {
 		log.WithContext(ctx).Debugf("peer %s may no longer sync after connecting: %v", peerKey.String(), err)
 		s.syncSem.Add(-1)
@@ -386,7 +410,7 @@ func (s *Server) handleHandshake(ctx context.Context, srv proto.ManagementServic
 	return peerKey, nil
 }
 
-func (s *Server) startResponseReceiver(ctx context.Context, srv proto.ManagementService_JobServer) {
+func (s *Server) startResponseReceiver(ctx context.Context, srv proto.ManagementService_JobServer, session *job.Channel, peerKey wgtypes.Key) {
 	go func() {
 		for {
 			msg, err := srv.Recv()
@@ -399,12 +423,12 @@ func (s *Server) startResponseReceiver(ctx context.Context, srv proto.Management
 			}
 
 			jobResp := &proto.JobResponse{}
-			if _, err := s.parseRequest(ctx, msg, jobResp); err != nil {
+			if key, err := s.parseRequest(ctx, msg, jobResp); err != nil || key != peerKey {
 				log.WithContext(ctx).Warnf("invalid job response: %v", err)
 				continue
 			}
 
-			if err := s.jobManager.HandleResponse(ctx, jobResp, msg.WgPubKey); err != nil {
+			if err := s.jobManager.HandleStreamResponse(ctx, session, jobResp, msg.WgPubKey); err != nil {
 				log.WithContext(ctx).Errorf("handle job response failed: %v", err)
 			}
 		}
@@ -413,7 +437,12 @@ func (s *Server) startResponseReceiver(ctx context.Context, srv proto.Management
 
 func (s *Server) sendJobsLoop(ctx context.Context, accountID string, peerKey wgtypes.Key, peer *nbpeer.Peer, updates *job.Channel, srv proto.ManagementService_JobServer) error {
 	// todo figure out better error handling strategy
-	defer s.jobManager.CloseChannel(ctx, accountID, peer.ID, updates)
+	defer s.jobManager.CloseStream(ctx, accountID, peer.ID, updates)
+	if s.jobManager.UsesRedisDelivery() {
+		if err := srv.SendHeader(nil); err != nil {
+			return err
+		}
+	}
 
 	for {
 		event, err := updates.Event(ctx)
@@ -428,7 +457,7 @@ func (s *Server) sendJobsLoop(ctx context.Context, accountID string, peerKey wgt
 			return ctx.Err()
 		}
 
-		if err := s.sendJob(ctx, peerKey, event, srv); err != nil {
+		if err := s.jobManager.Deliver(ctx, accountID, updates, event, func() error { return s.sendJob(ctx, peerKey, event, srv) }); err != nil {
 			log.WithContext(ctx).Warnf("send job failed: %v", err)
 			return nil
 		}

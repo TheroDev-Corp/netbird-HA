@@ -124,17 +124,19 @@ func (s *SqlStore) SweepInstanceChunk(ctx context.Context, instanceID string, la
 	}
 	args = append(args, instanceID, instanceID, limit, instanceID, arg)
 
-	result := s.db.WithContext(ctx).Exec(
-		`UPDATE peer_connections SET last_seen = `+raiseLastSeenTo(stamp)+`, instance_id = NULL
+	var count int64
+	err := s.transaction(ctx, func(tx *gorm.DB) error {
+		var err error
+		count, err = updatePeerConnections(tx, `UPDATE peer_connections SET last_seen = `+raiseLastSeenTo(stamp)+`, instance_id = NULL
 		WHERE instance_id = ?
 		AND peer_id IN (SELECT peer_id FROM peer_connections WHERE instance_id = ? LIMIT ?)
-		AND NOT EXISTS (SELECT 1 FROM management_instances WHERE id = ? AND last_seen >= `+threshold+`)`,
-		args...,
-	)
-	if result.Error != nil {
-		return 0, status.Errorf(status.Internal, "sweep instance %s: %v", instanceID, result.Error)
+		AND NOT EXISTS (SELECT 1 FROM management_instances WHERE id = ? AND last_seen >= `+threshold+`)`, args...)
+		return err
+	})
+	if err != nil {
+		return 0, status.Errorf(status.Internal, "sweep instance %s: %v", instanceID, err)
 	}
-	return int(result.RowsAffected), nil
+	return int(count), nil
 }
 
 // DeleteInstanceIfStale removes the instance row when its LastSeen is still older than
@@ -156,9 +158,9 @@ func (s *SqlStore) DeleteInstanceIfStale(ctx context.Context, id string) (bool, 
 // deleted.
 func (s *SqlStore) ReleaseInstance(ctx context.Context, id string) error {
 	err := s.transaction(ctx, func(tx *gorm.DB) error {
-		err := tx.Exec(
+		_, err := updatePeerConnections(tx,
 			"UPDATE peer_connections SET last_seen = "+raiseLastSeenTo("CURRENT_TIMESTAMP")+", instance_id = NULL WHERE instance_id = ?", id,
-		).Error
+		)
 		if err != nil {
 			return fmt.Errorf("release connections: %w", err)
 		}
@@ -177,13 +179,11 @@ func (s *SqlStore) ReleaseInstance(ctx context.Context, id string) error {
 // session is strictly newer than the stored one, and stamps LastSeen with the database
 // clock. It returns false when a newer session already holds the peer.
 func (s *SqlStore) ConnectPeer(ctx context.Context, accountID, peerID, instanceID string, session int64) (bool, error) {
-	rows, err := upsertPeerConnections(s.db.WithContext(ctx), instanceID, []types.PeerSession{{
-		AccountID: accountID, PeerID: peerID, SessionStartedAt: session,
-	}}, fenceNewer)
-	if err != nil {
-		return false, status.Errorf(status.Internal, "connect peer: %v", err)
-	}
-	return rows > 0, nil
+	return s.writePeerConnection(ctx, func(tx *gorm.DB) (int64, error) {
+		return upsertPeerConnections(tx, instanceID, []types.PeerSession{{
+			AccountID: accountID, PeerID: peerID, SessionStartedAt: session,
+		}}, fenceNewer)
+	})
 }
 
 // DisconnectPeer ends the account's peer connection of session, whether an instance still
@@ -192,16 +192,14 @@ func (s *SqlStore) ConnectPeer(ctx context.Context, accountID, peerID, instanceI
 // longer matches. It returns false when a newer session has replaced it or the peer does
 // not exist.
 func (s *SqlStore) DisconnectPeer(ctx context.Context, accountID, peerID string, session int64) (bool, error) {
-	result := s.db.WithContext(ctx).Exec(
-		`UPDATE peer_connections
+	return s.writePeerConnection(ctx, func(tx *gorm.DB) (int64, error) {
+		return updatePeerConnections(tx,
+			`UPDATE peer_connections
 		SET last_seen = `+raiseLastSeenTo("CURRENT_TIMESTAMP")+`, instance_id = NULL, session_started_at = session_started_at + 1
 		WHERE account_id = ? AND peer_id = ? AND session_started_at = ?`,
-		accountID, peerID, session,
-	)
-	if result.Error != nil {
-		return false, status.Errorf(status.Internal, "disconnect peer: %v", result.Error)
-	}
-	return result.RowsAffected > 0, nil
+			accountID, peerID, session,
+		)
+	})
 }
 
 // ReleasePeerConnection ends the account's peer connection of session on behalf of a login
@@ -210,17 +208,30 @@ func (s *SqlStore) DisconnectPeer(ctx context.Context, accountID, peerID string,
 // session no longer matches, while any later session still claims the peer. It returns
 // false when a newer session has replaced it or the peer has no such connection.
 func (s *SqlStore) ReleasePeerConnection(ctx context.Context, accountID, peerID string, session int64) (bool, error) {
-	result := s.db.WithContext(ctx).Exec(
-		`UPDATE peer_connections
+	return s.writePeerConnection(ctx, func(tx *gorm.DB) (int64, error) {
+		return updatePeerConnections(tx,
+			`UPDATE peer_connections
 		SET last_seen = CASE WHEN instance_id IS NOT NULL THEN CURRENT_TIMESTAMP ELSE last_seen END,
 		instance_id = NULL, session_started_at = session_started_at + 1
 		WHERE account_id = ? AND peer_id = ? AND session_started_at = ?`,
-		accountID, peerID, session,
-	)
-	if result.Error != nil {
-		return false, status.Errorf(status.Internal, "release peer connection: %v", result.Error)
+			accountID, peerID, session,
+		)
+	})
+}
+
+// Readers checkpoint private DNS records against the account serial. Publish the
+// connection and its serial in one commit, including deferred disconnect retries.
+func (s *SqlStore) writePeerConnection(ctx context.Context, write func(*gorm.DB) (int64, error)) (bool, error) {
+	var rows int64
+	err := s.transaction(ctx, func(tx *gorm.DB) error {
+		var err error
+		rows, err = write(tx)
+		return err
+	})
+	if err != nil {
+		return false, status.Errorf(status.Internal, "write peer connection: %v", err)
 	}
-	return result.RowsAffected > 0, nil
+	return rows > 0, nil
 }
 
 // RefreshPeerLastSeen stamps the LastSeen of the peer's connection record with the
@@ -259,7 +270,10 @@ func (s *SqlStore) ReRegisterPeers(ctx context.Context, instanceID string, sessi
 			break
 		}
 		end := min(start+peerConnectionChunkSize, len(sessions))
-		if _, err := upsertPeerConnections(s.db.WithContext(ctx), instanceID, sessions[start:end], fenceNewerOrSame); err != nil {
+		if err := s.transaction(ctx, func(tx *gorm.DB) error {
+			_, err := upsertPeerConnections(tx, instanceID, sessions[start:end], fenceNewerOrSame)
+			return err
+		}); err != nil {
 			errs = append(errs, status.Errorf(status.Internal, "re-register peers: %v", err))
 		}
 	}
@@ -279,7 +293,7 @@ func upsertPeerConnections(tx *gorm.DB, instanceID string, sessions []types.Peer
 		args = append(args, session.PeerID, session.AccountID, instanceID, session.SessionStartedAt)
 	}
 
-	result := tx.Exec(
+	return updatePeerConnections(tx,
 		`WITH incoming (peer_id, account_id, instance_id, session_started_at) AS (VALUES `+placeholders+`)
 		INSERT INTO peer_connections (peer_id, account_id, instance_id, session_started_at, last_seen)
 		SELECT incoming.peer_id, incoming.account_id, incoming.instance_id, incoming.session_started_at, CURRENT_TIMESTAMP
@@ -290,10 +304,24 @@ func upsertPeerConnections(tx *gorm.DB, instanceID string, sessions []types.Peer
 		WHERE peer_connections.session_started_at `+fence+` excluded.session_started_at`,
 		args...,
 	)
-	if result.Error != nil {
-		return 0, fmt.Errorf("upsert connections: %w", result.Error)
+}
+
+// updatePeerConnections runs inside the caller's transaction. The returned IDs are
+// exactly the sessions that passed the fence, including bulk release and recovery.
+func updatePeerConnections(tx *gorm.DB, query string, args ...any) (int64, error) {
+	var ids []string
+	if err := tx.Raw(query+" RETURNING peer_id", args...).Scan(&ids).Error; err != nil {
+		return 0, err
 	}
-	return result.RowsAffected, nil
+	for start := 0; start < len(ids); start += peerConnectionChunkSize {
+		end := min(start+peerConnectionChunkSize, len(ids))
+		if err := tx.Exec(`UPDATE accounts SET network_serial = network_serial + 1
+            WHERE id IN (SELECT account_id FROM peers WHERE id IN ? AND proxy_meta_embedded = ?)`,
+			ids[start:end], true).Error; err != nil {
+			return 0, err
+		}
+	}
+	return int64(len(ids)), nil
 }
 
 // createPeerConnections records the liveness of newly created peers: no instance holds

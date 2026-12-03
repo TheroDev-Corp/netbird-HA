@@ -25,12 +25,15 @@ func (s *SqlStore) CreatePeerJob(ctx context.Context, job *types.Job) error {
 func (s *SqlStore) CompletePeerJob(ctx context.Context, job *types.Job) error {
 	result := s.db.
 		Model(&types.Job{}).
-		Where(idQueryCondition, job.ID).
+		Where("id = ? AND status = ?", job.ID, types.JobStatusPending).
 		Updates(job)
 
 	if result.Error != nil {
 		log.WithContext(ctx).Errorf("failed to update job in store: %s", result.Error)
 		return status.Errorf(status.Internal, "failed to update job in store")
+	}
+	if result.RowsAffected == 0 {
+		return status.Errorf(status.PreconditionFailed, "job is no longer pending")
 	}
 	return nil
 }
@@ -100,4 +103,21 @@ func (s *SqlStore) GetPeerJobs(ctx context.Context, accountID, peerID string) ([
 	}
 
 	return jobs, nil
+}
+
+// HasPendingPeerJob reports whether this account's peer has unfinished work.
+func (s *SqlStore) HasPendingPeerJob(ctx context.Context, accountID, peerID string) (bool, error) {
+	var id string
+	result := s.db.WithContext(ctx).Model(&types.Job{}).
+		Select("id").Where(accountAndPeerIDQueryCondition+" AND status = ?", accountID, peerID, types.JobStatusPending).
+		Limit(1).Scan(&id)
+	return result.RowsAffected != 0, result.Error
+}
+
+// ExpirePendingPeerJobs fails jobs whose sender and stream both disappeared without cleanup.
+func (s *SqlStore) ExpirePendingPeerJobs(ctx context.Context, before time.Time) error {
+	now := time.Now().UTC()
+	return s.db.WithContext(ctx).Model(&types.Job{}).
+		Where("status = ? AND created_at < ?", types.JobStatusPending, before).
+		Updates(types.Job{Status: types.JobStatusFailed, FailedReason: "Job response timed out", CompletedAt: &now}).Error
 }

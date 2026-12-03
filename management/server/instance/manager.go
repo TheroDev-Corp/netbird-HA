@@ -87,8 +87,9 @@ type DefaultManager struct {
 	store              instanceStore
 	embeddedIdpManager embeddedIdP
 
-	setupRequired bool
-	setupMu       sync.RWMutex
+	createFirstSharedUser func(context.Context, string, string, string) (*idp.UserData, error)
+	setupRequired         bool
+	setupMu               sync.RWMutex
 
 	// Version caching
 	httpClient       *http.Client
@@ -112,6 +113,9 @@ func NewManager(ctx context.Context, store store.Store, idpManager idp.Manager) 
 
 	if ok && embeddedIdp != nil {
 		m.embeddedIdpManager = embeddedIdp
+		if embeddedIdp.HasSharedCredentials() {
+			m.createFirstSharedUser = embeddedIdp.CreateFirstUserWithPassword
+		}
 		err := m.loadSetupRequired(ctx)
 		if err != nil {
 			return nil, err
@@ -122,36 +126,27 @@ func NewManager(ctx context.Context, store store.Store, idpManager idp.Manager) 
 }
 
 func (m *DefaultManager) loadSetupRequired(ctx context.Context) error {
-	// Check if there are any accounts in the NetBird store
-	numAccounts, err := m.store.GetAccountsCounter(ctx)
+	required, err := m.readSetupRequired(ctx)
 	if err != nil {
 		return err
 	}
-	hasAccounts := numAccounts > 0
-
-	// Check if there are any users in the embedded IdP (Dex)
-	users, err := m.embeddedIdpManager.GetAllAccounts(ctx)
-	if err != nil {
-		return err
-	}
-	hasLocalUsers := len(users) > 0
-
 	m.setupMu.Lock()
-	m.setupRequired = !(hasAccounts || hasLocalUsers)
+	m.setupRequired = required
 	m.setupMu.Unlock()
 
 	return nil
 }
 
-// IsSetupRequired checks if instance setup is required.
-// Setup is required when:
-// 1. Embedded IDP is enabled
-// 2. No accounts exist in the store
-func (m *DefaultManager) IsSetupRequired(_ context.Context) (bool, error) {
+// IsSetupRequired reports whether an embedded IdP installation has neither
+// a Management account nor a local credential.
+func (m *DefaultManager) IsSetupRequired(ctx context.Context) (bool, error) {
 	if m.embeddedIdpManager == nil {
 		return false, nil
 	}
 
+	if m.createFirstSharedUser != nil {
+		return m.readSetupRequired(ctx)
+	}
 	m.setupMu.RLock()
 	defer m.setupMu.RUnlock()
 
@@ -169,6 +164,12 @@ func (m *DefaultManager) CreateOwnerUser(ctx context.Context, email, password, n
 		return nil, err
 	}
 
+	if m.createFirstSharedUser != nil {
+		if err := m.checkSetupRequiredFromDB(ctx); err != nil {
+			return nil, err
+		}
+		return m.createFirstSharedUser(ctx, email, password, name)
+	}
 	m.setupMu.Lock()
 	defer m.setupMu.Unlock()
 
@@ -242,23 +243,30 @@ func isNotFoundError(err error) bool {
 }
 
 func (m *DefaultManager) checkSetupRequiredFromDB(ctx context.Context) error {
+	required, err := m.readSetupRequired(ctx)
+	if err != nil {
+		return err
+	}
+	if !required {
+		return status.Errorf(status.PreconditionFailed, "setup already completed")
+	}
+	return nil
+}
+
+func (m *DefaultManager) readSetupRequired(ctx context.Context) (bool, error) {
 	numAccounts, err := m.store.GetAccountsCounter(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to check accounts: %w", err)
+		return false, fmt.Errorf("failed to check accounts: %w", err)
 	}
 	if numAccounts > 0 {
-		return status.Errorf(status.PreconditionFailed, "setup already completed")
+		return false, nil
 	}
 
 	users, err := m.embeddedIdpManager.GetAllAccounts(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to check IdP users: %w", err)
+		return false, fmt.Errorf("failed to check IdP users: %w", err)
 	}
-	if len(users) > 0 {
-		return status.Errorf(status.PreconditionFailed, "setup already completed")
-	}
-
-	return nil
+	return len(users) == 0, nil
 }
 
 func (m *DefaultManager) validateSetupInfo(email, password, name string) error {

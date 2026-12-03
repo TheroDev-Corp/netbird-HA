@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -137,6 +138,10 @@ func (m *SetupService) SetupOwner(ctx context.Context, email, password, name str
 }
 
 func (m *SetupService) rollbackSetup(ctx context.Context, userID, reason string, origErr error, accountID string) error {
+	// A caller disconnect must not interrupt cleanup after the credential was committed.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
 	if accountID == "" {
 		resolvedAccountID, err := m.lookupSetupAccountIDForRollback(ctx, userID)
 		if err != nil {
@@ -210,6 +215,9 @@ func (m *SetupService) rollbackSetupAccount(ctx context.Context, accountID, user
 	}
 
 	if !isSetupOnlyAccount(account, userID) {
+		if account.CreatedBy == userID {
+			return fmt.Errorf("retaining owner credential for shared account %s", accountID)
+		}
 		log.WithContext(ctx).Warnf("keeping account %s on setup rollback: shared with another user", accountID)
 		return nil
 	}

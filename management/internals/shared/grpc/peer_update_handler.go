@@ -89,6 +89,13 @@ func (pu *PeerUpdateHandler) HandleUpdates(ctx context.Context) error {
 			}
 
 			log.WithContext(ctx).Tracef("received an update for peer %s", pu.peerKey.String())
+			if update.MessageType == network_map.MessageTypeTerminal {
+				if err := pu.SendUpdate(ctx, update); err != nil {
+					return err
+				}
+				pu.cleanupFunc()
+				return nil
+			}
 			if pu.debouncer.ProcessUpdate(update) {
 				// Send immediately (first update or after quiet period)
 				if err := pu.SendUpdate(ctx, update); err != nil {

@@ -85,6 +85,16 @@ const (
 // Per-account synthesis failures are skipped rather than dropping every
 // account on the cluster.
 func SynthesizeServicesForCluster(ctx context.Context, s store.Store, clusterAddr string) ([]*rpservice.Service, error) {
+	return synthesizeCluster(ctx, s, clusterAddr, false)
+}
+
+// SynthesizeCompleteCluster returns an error when a mapping cannot be reconstructed.
+// A stream comparing successive snapshots must distinguish read failures from deletions.
+func SynthesizeCompleteCluster(ctx context.Context, s store.Store, clusterAddr string) ([]*rpservice.Service, error) {
+	return synthesizeCluster(ctx, s, clusterAddr, true)
+}
+
+func synthesizeCluster(ctx context.Context, s store.Store, clusterAddr string, complete bool) ([]*rpservice.Service, error) {
 	clusterAddr = strings.TrimSpace(clusterAddr)
 	if clusterAddr == "" {
 		return nil, nil
@@ -105,6 +115,9 @@ func SynthesizeServicesForCluster(ctx context.Context, s store.Store, clusterAdd
 		}
 		services, serr := SynthesizeServices(ctx, s, settings.AccountID)
 		if serr != nil {
+			if complete {
+				return nil, fmt.Errorf("synthesise cluster service: %w", serr)
+			}
 			continue
 		}
 		for _, svc := range services {

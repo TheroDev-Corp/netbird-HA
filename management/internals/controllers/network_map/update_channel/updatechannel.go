@@ -16,10 +16,16 @@ const channelBufferSize = 100
 type PeersUpdateManager struct {
 	// peerChannels is an update channel indexed by Peer.ID
 	peerChannels map[string]chan *network_map.UpdateMessage
+	haChannels   map[string]*haChannel
 	// channelsMux keeps the mutex to access peerChannels
 	channelsMux *sync.RWMutex
 	// metrics provides method to collect application metrics
 	metrics telemetry.AppMetrics
+}
+
+type haChannel struct {
+	serial uint64
+	queued bool
 }
 
 var _ network_map.PeersUpdateManager = (*PeersUpdateManager)(nil)
@@ -28,6 +34,7 @@ var _ network_map.PeersUpdateManager = (*PeersUpdateManager)(nil)
 func NewPeersUpdateManager(metrics telemetry.AppMetrics) *PeersUpdateManager {
 	return &PeersUpdateManager{
 		peerChannels: make(map[string]chan *network_map.UpdateMessage),
+		haChannels:   make(map[string]*haChannel),
 		channelsMux:  &sync.RWMutex{},
 		metrics:      metrics,
 	}
@@ -39,30 +46,67 @@ func (p *PeersUpdateManager) SendUpdate(ctx context.Context, peerID string, upda
 	var found, dropped bool
 
 	p.channelsMux.RLock()
-
-	defer func() {
+	if p.haChannels[peerID] != nil {
 		p.channelsMux.RUnlock()
+		p.channelsMux.Lock()
+		defer p.channelsMux.Unlock()
+	} else {
+		defer p.channelsMux.RUnlock()
+	}
+	defer func() {
 		if p.metrics != nil {
 			p.metrics.UpdateChannelMetrics().CountSendUpdateDuration(time.Since(start), found, dropped)
 		}
 	}()
 
-	if channel, ok := p.peerChannels[peerID]; ok {
-		found = true
-		select {
-		case channel <- update:
-			log.WithContext(ctx).Tracef("update was sent to channel for peer %s", peerID)
-		default:
-			dropped = true
-			log.WithContext(ctx).Warnf("channel for peer %s is %d full or closed", peerID, len(channel))
-		}
-	} else {
-		log.WithContext(ctx).Debugf("peer %s has no channel", peerID)
+	channel, found := p.peerChannels[peerID]
+	if !found {
+		return
 	}
+	ha := p.haChannels[peerID]
+	var serial uint64
+	var carriesMap bool
+	if ha != nil {
+		serial, carriesMap = syncMapSerial(update)
+		if carriesMap && ha.queued && serial < ha.serial {
+			return
+		}
+	}
+	select {
+	case channel <- update:
+		if ha != nil && carriesMap {
+			ha.serial, ha.queued = serial, true
+		}
+	default:
+		dropped = true
+		log.WithContext(ctx).Warnf("updates channel for peer %s is full", peerID)
+		if ha != nil {
+			// Reconnect for a fresh map if this stream cannot keep up.
+			p.terminateHAChannel(ctx, peerID, channel, nil)
+		}
+	}
+}
+
+func syncMapSerial(update *network_map.UpdateMessage) (uint64, bool) {
+	if networkMap := update.Update.GetNetworkMap(); networkMap != nil {
+		return networkMap.GetSerial(), true
+	}
+	if full := update.Update.GetNetworkMapEnvelope().GetFull(); full != nil {
+		return full.GetSerial(), true
+	}
+	return 0, false
 }
 
 // CreateChannel creates a go channel for a given peer used to deliver updates relevant to the peer.
 func (p *PeersUpdateManager) CreateChannel(ctx context.Context, peerID string) chan *network_map.UpdateMessage {
+	return p.createChannel(ctx, peerID, nil)
+}
+
+func (p *PeersUpdateManager) CreateHAChannel(ctx context.Context, peerID string) chan *network_map.UpdateMessage {
+	return p.createChannel(ctx, peerID, &haChannel{})
+}
+
+func (p *PeersUpdateManager) createChannel(ctx context.Context, peerID string, ha *haChannel) chan *network_map.UpdateMessage {
 	start := time.Now()
 
 	closed := false
@@ -83,6 +127,10 @@ func (p *PeersUpdateManager) CreateChannel(ctx context.Context, peerID string) c
 	// mbragin: todo shouldn't it be more? or configurable?
 	channel := make(chan *network_map.UpdateMessage, channelBufferSize)
 	p.peerChannels[peerID] = channel
+	delete(p.haChannels, peerID)
+	if ha != nil {
+		p.haChannels[peerID] = ha
+	}
 
 	log.WithContext(ctx).Debugf("opened updates channel for a peer %s", peerID)
 
@@ -92,6 +140,7 @@ func (p *PeersUpdateManager) CreateChannel(ctx context.Context, peerID string) c
 func (p *PeersUpdateManager) closeChannel(ctx context.Context, peerID string) {
 	if channel, ok := p.peerChannels[peerID]; ok {
 		delete(p.peerChannels, peerID)
+		delete(p.haChannels, peerID)
 		close(channel)
 
 		log.WithContext(ctx).Debugf("closed updates channel of a peer %s", peerID)
@@ -155,6 +204,38 @@ func (p *PeersUpdateManager) CloseSessionChannel(ctx context.Context, peerID str
 
 	p.closeChannel(ctx, peerID)
 	return true
+}
+
+// HAPendingMap reports the latest map queued for this exact stream.
+func (p *PeersUpdateManager) HAPendingMap(peerID string, session chan *network_map.UpdateMessage) (serial uint64, queued, active bool) {
+	p.channelsMux.RLock()
+	defer p.channelsMux.RUnlock()
+	ha := p.haChannels[peerID]
+	if ha == nil || p.peerChannels[peerID] != session {
+		return 0, false, false
+	}
+	return ha.serial, ha.queued, true
+}
+
+func (p *PeersUpdateManager) TerminateHAChannel(ctx context.Context, peerID string, session chan *network_map.UpdateMessage, terminal *network_map.UpdateMessage) {
+	p.channelsMux.Lock()
+	defer p.channelsMux.Unlock()
+	if p.peerChannels[peerID] == session && p.haChannels[peerID] != nil {
+		p.terminateHAChannel(ctx, peerID, session, terminal)
+	}
+}
+
+func (p *PeersUpdateManager) terminateHAChannel(ctx context.Context, peerID string, session chan *network_map.UpdateMessage, terminal *network_map.UpdateMessage) {
+	for len(session) > 0 {
+		select {
+		case <-session:
+		default:
+		}
+	}
+	if terminal != nil {
+		session <- terminal
+	}
+	p.closeChannel(ctx, peerID)
 }
 
 // GetAllConnectedPeers returns a copy of the connected peers map

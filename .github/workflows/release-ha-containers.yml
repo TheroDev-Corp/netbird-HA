@@ -1,0 +1,354 @@
+name: NetBird HA CI and release
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'release/**']
+    tags: ['*-ha']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netbird-ha-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY_PATH: ghcr.io/therodev-corp/netbird-ha
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      revision: ${{ steps.source.outputs.revision }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Validate source and chart
+        id: source
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^appVersion: "\([^"]*\)"$/\1/p' charts/netbird-ha/Chart.yaml)
+          revision=$(git rev-parse HEAD)
+          [[ "$version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+-ha$ ]]
+          release_branch="release/${BASH_REMATCH[1]}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" == "$version" ]]
+            depth=()
+            if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+              depth+=(--unshallow)
+            fi
+            git fetch --no-tags "${depth[@]}" origin "+refs/heads/$release_branch:refs/remotes/origin/$release_branch"
+            git merge-base --is-ancestor "$revision" "origin/$release_branch"
+          fi
+          helm lint charts/netbird-ha --strict -f infrastructure_files/ha-lab/helm-values.yaml
+          helm template netbird-ha charts/netbird-ha -f infrastructure_files/ha-lab/helm-values.yaml >/dev/null
+          {
+            echo "version=$version"
+            echo "revision=$revision"
+          } >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Go lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcap-dev
+      - uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9.2.1
+        with:
+          version: v2.15.0
+          args: >-
+            --timeout=12m
+            ./combined/...
+            ./idp/dex/...
+            ./management/...
+            ./shared/management/...
+            ./signal/...
+            ./shared/signal/...
+            ./relay/...
+            ./infrastructure_files/ha-lab/...
+
+  tests:
+    name: Go tests (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: management-sqlite
+            store: sqlite
+          - suite: management-postgres
+            store: postgres
+          - suite: combined-signal-relay
+            store: ''
+    env:
+      CI: 'true'
+      CGO_ENABLED: '1'
+      NETBIRD_STORE_ENGINE: ${{ matrix.store }}
+    services:
+      redis:
+        image: ${{ matrix.store != '' && 'redis:7.4-alpine' || '' }}
+        ports: ['6379/tcp']
+        options: --health-cmd "redis-cli ping" --health-interval 1s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Test Management HA packages
+        if: matrix.store != ''
+        run: |
+          set -o pipefail
+          go test -json -tags=devcert -exec 'sudo --preserve-env=CI,NETBIRD_STORE_ENGINE' -timeout 12m \
+            ./management/internals/controllers/network_map/... \
+            ./management/internals/server/... \
+            ./management/internals/shared/grpc/... \
+            ./management/internals/modules/mcpapi/... \
+            ./management/server/instance/... \
+            | go run ./tools/gotestsummary
+      - name: Test Combined, Signal and Relay
+        if: matrix.store == ''
+        run: |
+          set -o pipefail
+          go test -json -race -timeout 12m ./combined/... ./signal/... ./shared/signal/... ./relay/... \
+            | go run ./tools/gotestsummary
+      - name: Check rendered MCP discovery routes
+        if: matrix.store == ''
+        run: go test -tags=integration -count=1 -v ./infrastructure_files/ha-lab/chart
+      - name: Test job handoff and private DNS revisions
+        if: matrix.store != ''
+        env:
+          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/ha-store-regressions.log"
+          go test -race -count=1 -v -tags=devcert \
+            -run '^(TestRedisJobHandoffAndUncertainReceipt|TestEmbeddedProxyConnectionAndDNSRevision)$' \
+            ./management/server/job ./management/server/store | tee "$output"
+          grep -F -- '--- PASS: TestRedisJobHandoffAndUncertainReceipt (' "$output"
+          grep -F -- "--- PASS: TestEmbeddedProxyConnectionAndDNSRevision/$NETBIRD_STORE_ENGINE (" "$output"
+      - name: Test concurrent creation of the first Dex user
+        if: matrix.store == 'postgres'
+        run: go test -race -count=1 -v -run '^TestFirstPostgresUser$' ./idp/dex
+      - name: Test shared geolocation snapshots with Redis
+        if: matrix.store == 'sqlite'
+        env:
+          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/ha-geolocation.log"
+          go test -race -count=1 -v -run '^(TestSharedGeolocation|TestImportCityCSVRetry)' ./management/server/geolocation | tee "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationCache (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationCancelColdStart (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationStalePublisher (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationCrashRecovery (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationColdOriginOutage (' "$output"
+          grep -F -- '--- PASS: TestImportCityCSVRetry (' "$output"
+
+  images:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(github.ref_type == 'tag'
+            && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]'
+            || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.source.outputs.version }}
+      REVISION: ${{ needs.source.outputs.revision }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Build and start each image on the native architecture
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/platform-images"
+          for component in management signal relay; do
+            archive="$RUNNER_TEMP/platform-images/$component.tar"
+            local_image="netbird-ha-local/netbird-ha-$component:kind"
+            docker_archive="$RUNNER_TEMP/$component.docker.tar"
+            docker buildx build \
+              --file infrastructure_files/ha-release/Dockerfile \
+              --platform "linux/$ARCH" --provenance=false \
+              --build-arg "COMPONENT=$component" --build-arg "VERSION=$VERSION" --build-arg "REVISION=$REVISION" \
+              --tag "$local_image" --output "type=oci,dest=$archive" .
+            skopeo --override-os linux --override-arch "$ARCH" copy \
+              "oci-archive:$archive" "docker-archive:$docker_archive:$local_image"
+            docker load --input "$docker_archive"
+            test "$(docker image inspect "$local_image" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCH"
+            timeout 45s docker run --rm --network none "$local_image" --help >/dev/null
+            rm "$docker_archive"
+            docker image rm "$local_image"
+            echo "$component linux/$ARCH smoke test passed" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ha-images-${{ matrix.arch }}
+          path: ${{ runner.temp }}/platform-images/*.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  kind:
+    name: HA kind acceptance
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ha-images-amd64
+          path: ${{ runner.temp }}/platform-images
+      - name: Set the isolated kubeconfig path
+        run: echo "KUBECONFIG=$RUNNER_TEMP/netbird-ha.kubeconfig" >> "$GITHUB_ENV"
+      - uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
+        with:
+          cluster_name: netbird-ha
+          kubeconfig: ${{ env.KUBECONFIG }}
+          wait: 180s
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Exercise install and upgrade with the release image candidates
+        run: |
+          set -euo pipefail
+          for component in management signal relay; do
+            image="netbird-ha-local/netbird-ha-$component:kind"
+            archive="$RUNNER_TEMP/$component.docker.tar"
+            skopeo copy "oci-archive:$RUNNER_TEMP/platform-images/$component.tar" "docker-archive:$archive:$image"
+            docker load --input "$archive"
+            rm "$archive"
+            kind load docker-image "$image" --name netbird-ha
+          done
+          sh infrastructure_files/ha-lab/verify-helm.sh
+      - name: Exercise cutover, active-active traffic, rollout and rollback
+        run: |
+          set -euo pipefail
+          NB_HA_BUILD_DIR="$RUNNER_TEMP/ha-lab-bin" sh infrastructure_files/ha-lab/build-local.sh
+          kind load docker-image netbird-ha-local:lab --name netbird-ha
+          sh infrastructure_files/ha-lab/verify-kind.sh
+
+  indexes:
+    if: github.ref_type == 'tag'
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: ha-images-*
+          path: ${{ runner.temp }}/platform-images
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Assemble and verify OCI indexes
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ha-indexes"
+          for component in management signal relay; do
+            layout="$RUNNER_TEMP/$component"
+            for arch in amd64 arm64; do
+              skopeo --override-os linux --override-arch "$arch" copy --preserve-digests \
+                "oci-archive:$RUNNER_TEMP/platform-images/ha-images-$arch/$component.tar" \
+                "oci:$layout:$arch"
+            done
+            python3 infrastructure_files/ha-release/merge-index.py "$layout"
+            skopeo inspect --raw "oci:$layout:release" |
+              jq -e '(.manifests | map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64","linux/arm64"]'
+            tar -C "$layout" -cf "$RUNNER_TEMP/ha-indexes/$component.tar" blobs index.json oci-layout
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ha-release-indexes
+          path: ${{ runner.temp }}/ha-indexes/*.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'TheroDev-Corp/netbird-HA'
+    needs: [source, lint, tests, kind, indexes]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+      REVISION: ${{ needs.source.outputs.revision }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ha-release-indexes
+          path: ${{ runner.temp }}/ha-indexes
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Publish and verify the exact tested OCI indexes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          echo "Source: $VERSION ($REVISION)" >> "$GITHUB_STEP_SUMMARY"
+          declare -A digests
+          pending=()
+          for component in management signal relay; do
+            layout="$RUNNER_TEMP/$component"
+            mkdir "$layout"
+            tar -xf "$RUNNER_TEMP/ha-indexes/$component.tar" -C "$layout"
+            digest=$(skopeo inspect --raw "oci:$layout:release" | sha256sum)
+            digest="sha256:${digest%% *}"
+            digests[$component]="$digest"
+            image="$REGISTRY_PATH-$component:$VERSION"
+            if skopeo inspect --raw "docker://$image" > "$RUNNER_TEMP/remote-index" 2> "$RUNNER_TEMP/registry-error"; then
+              remote=$(sha256sum < "$RUNNER_TEMP/remote-index")
+              if [[ "sha256:${remote%% *}" != "$digest" ]]; then
+                echo "Refusing to overwrite $image, which has a different digest" >&2
+                exit 1
+              fi
+            elif grep -Eiq 'manifest unknown|name unknown|manifest.*not found' "$RUNNER_TEMP/registry-error"; then
+              pending+=("$component")
+            else
+              cat "$RUNNER_TEMP/registry-error" >&2
+              exit 1
+            fi
+          done
+          for component in "${pending[@]}"; do
+            image="$REGISTRY_PATH-$component:$VERSION"
+            skopeo copy --all --preserve-digests "oci:$RUNNER_TEMP/$component:release" "docker://$image"
+          done
+          for component in management signal relay; do
+            image="$REGISTRY_PATH-$component:$VERSION"
+            skopeo inspect --raw "docker://$image" > "$RUNNER_TEMP/remote-index"
+            remote=$(sha256sum < "$RUNNER_TEMP/remote-index")
+            test "sha256:${remote%% *}" = "${digests[$component]}"
+            jq -e '(.manifests | map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64","linux/arm64"]' "$RUNNER_TEMP/remote-index"
+            echo "- $image @ ${digests[$component]}" >> "$GITHUB_STEP_SUMMARY"
+          done

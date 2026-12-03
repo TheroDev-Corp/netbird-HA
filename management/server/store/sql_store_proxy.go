@@ -99,6 +99,13 @@ func valOrNull(v *string) string {
 	return *v
 }
 
+// IsProxySessionCurrent checks whether the connected proxy row still belongs to this stream.
+func (s *SqlStore) IsProxySessionCurrent(ctx context.Context, proxyID, sessionID string) (bool, error) {
+	var count int64
+	err := s.db.WithContext(ctx).Model(&proxy.Proxy{}).Where("id = ? AND session_id = ? AND status = ?", proxyID, sessionID, proxy.StatusConnected).Count(&count).Error
+	return count == 1, err
+}
+
 // DisconnectProxy marks a proxy as disconnected only if the session ID matches.
 // This prevents a slow-to-close old session from overwriting a newer reconnection.
 func (s *SqlStore) DisconnectProxy(ctx context.Context, proxyID, sessionID string) error {
