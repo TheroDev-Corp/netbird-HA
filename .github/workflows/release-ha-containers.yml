@@ -19,7 +19,12 @@ env:
 jobs:
   source:
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      validated-artifact: ${{ steps.validation.outputs.artifact }}
+      validated-run: ${{ steps.validation.outputs.run }}
       version: ${{ steps.source.outputs.version }}
       revision: ${{ steps.source.outputs.revision }}
     steps:
@@ -48,9 +53,44 @@ jobs:
           {
             echo "version=$version"
             echo "revision=$revision"
+            echo "release-branch=$release_branch"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Find a successful release branch run for this exact revision
+        id: validation
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'TheroDev-Corp/netbird-HA'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ steps.source.outputs.release-branch }}
+          REVISION: ${{ steps.source.outputs.revision }}
+        run: |
+          set -euo pipefail
+          if run=$(gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/release-ha-containers.yml/runs" \
+            -f event=push -f status=success -f branch="$RELEASE_BRANCH" -f head_sha="$REVISION" \
+            --jq '.workflow_runs[] | select(
+              .event == "push" and .conclusion == "success"
+              and .head_branch == env.RELEASE_BRANCH and .head_sha == env.REVISION
+              and .repository.full_name == env.GITHUB_REPOSITORY
+              and .head_repository.full_name == env.GITHUB_REPOSITORY
+            ) | .id' | sed -n '1p') && [[ "$run" =~ ^[0-9]+$ ]] &&
+            artifact=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+              -f name=ha-images-amd64 --jq '.artifacts[] | select(
+                .name == "ha-images-amd64" and .expired == false
+                and (.digest // "" | test("^sha256:[0-9a-f]{64}$"))
+              ) | .id') && [[ "$artifact" =~ ^[0-9]+$ ]]; then
+            {
+              echo "run=$run"
+              echo "artifact=$artifact"
+            } >> "$GITHUB_OUTPUT"
+            echo "Reusing exact-revision checks from release branch run $run" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No verified release branch run and archive available; running all checks" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   lint:
+    needs: source
+    if: needs.source.outputs.validated-run == ''
     name: Go lint
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -78,6 +118,8 @@ jobs:
             ./infrastructure_files/ha-lab/...
 
   tests:
+    needs: source
+    if: needs.source.outputs.validated-run == ''
     name: Go tests (${{ matrix.suite }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -131,7 +173,7 @@ jobs:
       - name: Test job handoff and private DNS revisions
         if: matrix.store != ''
         env:
-          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/ha-store-regressions.log"
@@ -146,7 +188,7 @@ jobs:
       - name: Test shared geolocation snapshots with Redis
         if: matrix.store == 'sqlite'
         env:
-          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/ha-geolocation.log"
@@ -168,6 +210,9 @@ jobs:
             && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]'
             || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.runner }}
+    permissions:
+      actions: read
+      contents: read
     timeout-minutes: 40
     env:
       ARCH: ${{ matrix.arch }}
@@ -177,9 +222,47 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Download the tested amd64 archives
+        id: download
+        if: matrix.arch == 'amd64' && needs.source.outputs.validated-run != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.source.outputs.validated-artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/restored-images
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.validated-run }}
+          digest-mismatch: error
+      - name: Validate the restored amd64 archives
+        id: reuse
+        if: steps.download.outcome == 'success'
+        env:
+          VALIDATED_RUN: ${{ needs.source.outputs.validated-run }}
+        run: |
+          set -euo pipefail
+          staging="$RUNNER_TEMP/restored-images"
+          for component in management signal relay; do
+            if ! skopeo inspect --config "oci-archive:$staging/$component.tar" |
+              jq -e --arg version "$VERSION" --arg revision "$REVISION" --arg title "netbird-ha-$component" '
+                .os == "linux" and .architecture == "amd64"
+                and .config.Labels["org.opencontainers.image.title"] == $title
+                and .config.Labels["org.opencontainers.image.version"] == $version
+                and .config.Labels["org.opencontainers.image.revision"] == $revision
+              ' >/dev/null; then
+              echo "Tested archive does not match the release; rebuilding and testing the new candidates" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/platform-images"
+          mv "$staging/management.tar" "$staging/signal.tar" "$staging/relay.tar" "$RUNNER_TEMP/platform-images/"
+          echo "restored=true" >> "$GITHUB_OUTPUT"
+          echo "Restored Helm-tested amd64 archives from run $VALIDATED_RUN" >> "$GITHUB_STEP_SUMMARY"
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        if: steps.reuse.outputs.restored != 'true'
       - name: Build and start each image on the native architecture
+        if: steps.reuse.outputs.restored != 'true'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/platform-images"
@@ -198,9 +281,30 @@ jobs:
             test "$(docker image inspect "$local_image" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCH"
             timeout 45s docker run --rm --network none "$local_image" --help >/dev/null
             rm "$docker_archive"
-            docker image rm "$local_image"
             echo "$component linux/$ARCH smoke test passed" >> "$GITHUB_STEP_SUMMARY"
           done
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.arch == 'amd64' && steps.reuse.outputs.restored != 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Set the isolated kubeconfig path
+        if: matrix.arch == 'amd64' && steps.reuse.outputs.restored != 'true'
+        run: echo "KUBECONFIG=$RUNNER_TEMP/netbird-ha.kubeconfig" >> "$GITHUB_ENV"
+      - uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
+        if: matrix.arch == 'amd64' && steps.reuse.outputs.restored != 'true'
+        with:
+          cluster_name: netbird-ha
+          kubeconfig: ${{ env.KUBECONFIG }}
+          wait: 180s
+      - name: Exercise install and upgrade with the release image candidates
+        if: matrix.arch == 'amd64' && steps.reuse.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
+          for component in management signal relay; do
+            kind load docker-image "netbird-ha-local/netbird-ha-$component:kind" --name netbird-ha
+          done
+          sh infrastructure_files/ha-lab/verify-helm.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ha-images-${{ matrix.arch }}
@@ -210,8 +314,9 @@ jobs:
           retention-days: 7
 
   kind:
-    name: HA kind acceptance
-    needs: images
+    name: HA kind cutover and rollback
+    needs: source
+    if: needs.source.outputs.validated-run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -224,10 +329,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ha-images-amd64
-          path: ${{ runner.temp }}/platform-images
       - name: Set the isolated kubeconfig path
         run: echo "KUBECONFIG=$RUNNER_TEMP/netbird-ha.kubeconfig" >> "$GITHUB_ENV"
       - uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
@@ -235,19 +336,6 @@ jobs:
           cluster_name: netbird-ha
           kubeconfig: ${{ env.KUBECONFIG }}
           wait: 180s
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
-      - name: Exercise install and upgrade with the release image candidates
-        run: |
-          set -euo pipefail
-          for component in management signal relay; do
-            image="netbird-ha-local/netbird-ha-$component:kind"
-            archive="$RUNNER_TEMP/$component.docker.tar"
-            skopeo copy "oci-archive:$RUNNER_TEMP/platform-images/$component.tar" "docker-archive:$archive:$image"
-            docker load --input "$archive"
-            rm "$archive"
-            kind load docker-image "$image" --name netbird-ha
-          done
-          sh infrastructure_files/ha-lab/verify-helm.sh
       - name: Exercise cutover, active-active traffic, rollout and rollback
         run: |
           set -euo pipefail
@@ -294,7 +382,13 @@ jobs:
           retention-days: 7
 
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'TheroDev-Corp/netbird-HA'
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag'
+        && github.repository == 'TheroDev-Corp/netbird-HA'
+        && needs.source.result == 'success' && needs.indexes.result == 'success'
+        && ((needs.lint.result == 'success' && needs.tests.result == 'success' && needs.kind.result == 'success')
+          || (needs.source.outputs.validated-run != '' && needs.lint.result == 'skipped'
+            && needs.tests.result == 'skipped' && needs.kind.result == 'skipped')) }}
     needs: [source, lint, tests, kind, indexes]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
