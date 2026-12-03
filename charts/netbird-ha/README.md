@@ -91,22 +91,22 @@ connections can outlive a control-plane reconnect. The one-node lab does not est
 The **Build NetBird HA containers** workflow builds the chart's
 `appVersion` for `linux/amd64` and `linux/arm64`. It builds all three OCI
 archives before the optional publishing step. The initial version is
-`0.84.1-ha.1` for the following images.
+`0.84.1-ha` for the following images.
 
 - `ghcr.io/therodev-corp/netbird-ha-management`
 - `ghcr.io/therodev-corp/netbird-ha-signal`
 - `ghcr.io/therodev-corp/netbird-ha-relay`
 
-The `ha-images-<appVersion>` Git tag starts a release from its exact commit.
-Once the workflow is present on the default branch, a manual dispatch with
-`publish` off can also build without publishing. The workflow launches each
-architecture with `--help` before publishing. It records the OCI index digests
+Dispatch the Build NetBird HA containers workflow from main. It checks out
+the exact 0.84.1-ha Git tag, which keeps the stable NetBird baseline separate
+from upstream changes on main. Enable publish to push to GHCR. The workflow
+launches each architecture with --help before publishing. It records the OCI index digests
 and requires exactly `linux/amd64` and `linux/arm64` in each published index.
 Pin each component with `management.image.digest`, `signal.image.digest` and
 `relay.image.digest` to deploy the exact indexes recorded in the release.
 Chart pulls require package visibility or an `imagePullSecrets` entry. If
 publication stops partway through, check the three registry indexes before
-retrying and use a new version for the next complete release.
+retrying. The workflow skips an existing index only when its digest matches the CI output; it never replaces a different index.
 
 For the local smoke run, build and load the three images into the existing
 one-node kind. Use its isolated kubeconfig.
