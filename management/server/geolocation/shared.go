@@ -34,7 +34,7 @@ type sharedOptions struct {
 
 type sharedGeolocation struct {
 	cache     geoCache
-	dir       string
+	workspace *geoWorkspace
 	opts      sharedOptions
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -81,24 +81,24 @@ func newSharedGeolocation(parent context.Context, dir, redisURL string, opts sha
 		return nil, errors.New("invalid geolocation Redis URL")
 	}
 	redisOpts.ContextTimeoutEnabled = true
+	workspace, err := openGeoWorkspace(parent, dir)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &sharedGeolocation{
-		dir: dir, opts: opts, cancel: cancel, done: make(chan struct{}),
+		workspace: workspace, opts: opts, cancel: cancel, done: make(chan struct{}),
 		cache: geoCache{redis.NewClient(redisOpts), fmt.Sprintf("netbird:ha:v1:geolocation:{%x}", sha256.Sum256([]byte(opts.sourceURL)))},
 	}
 	if err := s.start(ctx); err != nil {
 		cancel()
-		_ = s.cache.rdb.Close()
-		return nil, err
+		return nil, errors.Join(err, s.cache.rdb.Close(), workspace.close())
 	}
 	go s.run(ctx)
 	return s, nil
 }
 
 func (s *sharedGeolocation) start(ctx context.Context) error {
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	ticker := time.NewTicker(250 * time.Millisecond)
@@ -237,7 +237,7 @@ func (s *sharedGeolocation) prepareRelease(ctx context.Context, id string) error
 			return errors.New("geolocation source has an older release than the cache")
 		}
 	}
-	dir, err := os.MkdirTemp(s.dir, "geo-build-")
+	dir, err := os.MkdirTemp(s.workspace.dir, "geo-build-")
 	if err != nil {
 		return err
 	}
@@ -310,7 +310,7 @@ func openSharedPair(ctx context.Context, dir string) (*geolocationImpl, error) {
 }
 
 func (s *sharedGeolocation) install(ctx context.Context, raw string) error {
-	dir, err := os.MkdirTemp(s.dir, "geo-snapshot-")
+	dir, err := os.MkdirTemp(s.workspace.dir, "geo-snapshot-")
 	if err != nil {
 		return err
 	}
@@ -380,7 +380,7 @@ func (s *sharedGeolocation) Stop() error {
 		old := s.current
 		s.current = nil
 		s.mu.Unlock()
-		s.closeErr = errors.Join(closeSharedPair(old), s.cache.rdb.Close())
+		s.closeErr = errors.Join(closeSharedPair(old), s.cache.rdb.Close(), s.workspace.close())
 	})
 	return s.closeErr
 }

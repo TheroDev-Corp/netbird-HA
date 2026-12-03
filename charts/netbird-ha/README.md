@@ -94,11 +94,34 @@ can enable it by setting the value to `false`.
 Management checks the source every six hours and polls Redis every minute.
 A successful update switches each running pod to the matching database pair.
 If an update fails, a pod with a loaded snapshot continues serving that
-generation. After loss or eviction of the shared snapshot, a new pod needs a
-healthy Redis and a reachable source to initialize geolocation. A pod starting
-while Redis is unavailable cannot restore its readers from another pod.
+generation. If Redis has no snapshot and the source is unreachable, a new
+Management process exits during startup. Its REST and gRPC APIs are unavailable.
+A running process keeps serving from its local readers. A new pod also needs
+Redis to be reachable even when the snapshot is present.
 Allow time on a first installation for the download and SQLite import. With
 geolocation enabled, the Management startup probe allows twelve minutes per pod.
+
+Before a rollout, keep any existing Management pods serving traffic. To warm
+an empty cache, start one geolocation-enabled Management instance against the
+target Redis database with access to the configured source. Wait for its
+`/readyz` endpoint and the `activated shared geolocation databases` log entry.
+On an existing installation a running geolocation-enabled instance can also
+repopulate an emptied cache on its next poll. Check the release with
+`redis-cli`, using the same host, authentication, TLS and database settings as
+Management:
+
+```sh
+source_url=https://pkgs.netbird.io/geolocation-dbs  # Or the configured mirror, without trailing slashes.
+source_hash=$(printf '%s' "${source_url%/}" | sha256sum | cut -d' ' -f1)
+redis-cli HGET "netbird:ha:v1:geolocation:{${source_hash}}:active" manifest
+```
+
+The manifest contains the release date and the digests and sizes of both
+databases. Keep the same source URL and Redis database through the rollout.
+Enable Redis persistence and retain a tested backup containing the complete
+active hash before replacing Redis. When restoring to a new Redis endpoint,
+start one Management pod outside the serving pool against it and verify
+readiness before switching the control plane to that Redis endpoint.
 
 Budget Redis capacity for the uncompressed MMDB plus the generated SQLite
 catalogue, in addition to the other HA data. During refresh Redis holds both

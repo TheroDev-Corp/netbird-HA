@@ -117,13 +117,26 @@ func loadDatabase(checksumURL string, fileURL string, extractFunc func(src strin
 	return extractFunc(dbFile, temp)
 }
 
-func importCityCSV(ctx context.Context, dataDir, csvFile, sqliteFile string) (result error) {
+func importCityCSV(ctx context.Context, dataDir, csvFile, sqliteFile string) error {
+	staging, err := os.MkdirTemp(dataDir, ".geo-import-")
+	if err != nil {
+		return err
+	}
+	defer removeGeoDir(staging)
+	prepared := path.Join(staging, "locations.db")
+	if err := buildCityDatabase(ctx, csvFile, prepared); err != nil {
+		return err
+	}
+	return os.Rename(prepared, path.Join(dataDir, sqliteFile))
+}
+
+func buildCityDatabase(ctx context.Context, csvFile, sqliteFile string) (result error) {
 	f, err := os.Open(csvFile)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	db, err := gorm.Open(sqlite.Open(path.Join(dataDir, sqliteFile)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := gorm.Open(sqlite.Open(sqliteFile), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		return err
 	}
@@ -137,9 +150,14 @@ func importCityCSV(ctx context.Context, dataDir, csvFile, sqliteFile string) (re
 			return err
 		}
 		reader := csv.NewReader(f)
-		if _, err := reader.Read(); err != nil {
+		header, err := reader.Read()
+		if err != nil {
 			return err
 		}
+		if len(header) < geonamesCsvFields {
+			return fmt.Errorf("geonames header has %d fields", len(header))
+		}
+		rows := 0
 		batch := make([]GeoNames, 0, 500)
 		for {
 			record, err := reader.Read()
@@ -153,6 +171,7 @@ func importCityCSV(ctx context.Context, dataDir, csvFile, sqliteFile string) (re
 			if err != nil {
 				return err
 			}
+			rows++
 			batch = append(batch, row)
 			if len(batch) == cap(batch) {
 				if err := tx.Create(&batch).Error; err != nil {
@@ -160,6 +179,9 @@ func importCityCSV(ctx context.Context, dataDir, csvFile, sqliteFile string) (re
 				}
 				batch = batch[:0]
 			}
+		}
+		if rows == 0 {
+			return errors.New("empty geonames CSV")
 		}
 		if len(batch) != 0 {
 			if err := tx.Create(&batch).Error; err != nil {

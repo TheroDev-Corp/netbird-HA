@@ -150,10 +150,13 @@ jobs:
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/ha-geolocation.log"
-          go test -race -count=1 -v -run '^TestSharedGeolocation' ./management/server/geolocation | tee "$output"
+          go test -race -count=1 -v -run '^(TestSharedGeolocation|TestImportCityCSVRetry)' ./management/server/geolocation | tee "$output"
           grep -F -- '--- PASS: TestSharedGeolocationCache (' "$output"
           grep -F -- '--- PASS: TestSharedGeolocationCancelColdStart (' "$output"
           grep -F -- '--- PASS: TestSharedGeolocationStalePublisher (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationCrashRecovery (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationColdOriginOutage (' "$output"
+          grep -F -- '--- PASS: TestImportCityCSVRetry (' "$output"
 
   images:
     needs: source
