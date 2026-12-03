@@ -75,6 +75,7 @@ type Server struct {
 	sendTimeout time.Duration
 
 	peerAuth *peerAuth
+	ha       *redisSignal
 }
 
 // NewServer creates a new Signal server
@@ -84,6 +85,10 @@ func NewServer(ctx context.Context, meter metric.Meter, metricsPrefix ...string)
 
 // NewServerWithPeerAuth creates a new Signal server that checks the token bound to the peer keys.
 func NewServerWithPeerAuth(ctx context.Context, meter metric.Meter, peerAuthCfg PeerAuthConfig, metricsPrefix ...string) (*Server, error) {
+	return newSignalServer(ctx, meter, peerAuthCfg, os.Getenv(signalRedisAddress), metricsPrefix...)
+}
+
+func newSignalServer(ctx context.Context, meter metric.Meter, peerAuthCfg PeerAuthConfig, redisAddress string, metricsPrefix ...string) (*Server, error) {
 	pa, err := newPeerAuth(peerAuthCfg)
 	if err != nil {
 		return nil, fmt.Errorf("peer auth: %w", err)
@@ -114,6 +119,15 @@ func NewServerWithPeerAuth(ctx context.Context, meter metric.Meter, peerAuthCfg 
 		sendTimeout:   sTimeout,
 		peerAuth:      pa,
 	}
+	if redisAddress != "" {
+		s.ha, err = startRedisSignal(ctx, redisAddress, func(r *redisSignal, ctx context.Context, lease string, msg *proto.EncryptedMessage) {
+			s.receiveRedisSignal(r, ctx, lease, msg)
+		})
+		if err != nil {
+			return nil, err
+		}
+		s.OnStop(s.ha.close)
+	}
 	s.OnStop(pa.start())
 
 	stopProfiling := profiling.Start(applicationName)
@@ -143,6 +157,9 @@ func (s *Server) Send(ctx context.Context, msg *proto.EncryptedMessage) (*proto.
 		if p, found := s.registry.Get(msg.Key); found && p.Authenticated {
 			return nil, legacyTakeoverError(msg.Key)
 		}
+	}
+	if s.ha != nil {
+		return s.sendRedisSignal(ctx, msg, authenticated)
 	}
 
 	if _, found := s.registry.Get(msg.RemoteKey); found {
@@ -185,6 +202,7 @@ func (s *Server) recordSendResult(ctx context.Context, route, result string) {
 // ConnectStream connects to the exchange stream
 func (s *Server) ConnectStream(stream proto.SignalExchange_ConnectStreamServer) error {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	p, err := s.RegisterPeer(stream, cancel)
 	if err != nil {
 		return err
@@ -228,6 +246,14 @@ func (s *Server) RegisterPeer(stream proto.SignalExchange_ConnectStreamServer, c
 
 	p := peer.NewPeer(id[0], stream, cancel)
 	p.Authenticated = authenticated
+	if s.ha != nil {
+		if err := s.ha.register(p, s.registry); err != nil {
+			s.metrics.RegistrationFailures.Add(stream.Context(), 1, metric.WithAttributes(attribute.String(labelError, labelErrorFailedRegistration)))
+			return nil, err
+		}
+		s.metrics.RegistrationDelay.Record(stream.Context(), float64(time.Since(start).Nanoseconds())/1e6)
+		return p, nil
+	}
 	if err := s.registry.Register(p); err != nil {
 		if errors.Is(err, peer.ErrAuthenticatedPeerExists) {
 			s.metrics.RegistrationFailures.Add(stream.Context(), 1, metric.WithAttributes(attribute.String(labelError, labelErrorPeerAuth)))
@@ -253,6 +279,9 @@ func (s *Server) DeregisterPeer(p *peer.Peer) {
 	log.Debugf("peer disconnected [%s] [streamID %d] ", p.Id, p.StreamID)
 	s.metrics.PeerConnectionDuration.Record(p.Stream.Context(), int64(time.Since(p.RegisteredAt).Seconds()))
 	s.registry.Deregister(p)
+	if s.ha != nil {
+		s.ha.release(p)
+	}
 }
 
 // forwardMessageToPeer writes msg to its destination stream on this node and
@@ -273,8 +302,11 @@ func (s *Server) forwardMessageToPeer(ctx context.Context, msg *proto.EncryptedM
 	}
 
 	s.metrics.GetRegistrationDelay.Record(ctx, float64(time.Since(getRegistrationStart).Nanoseconds())/1e6, metric.WithAttributes(attribute.String(labelType, labelTypeStream), attribute.String(labelRegistrationStatus, labelRegistrationFound)))
-	start := time.Now()
+	return s.forwardToPeer(ctx, dstPeer, msg)
+}
 
+func (s *Server) forwardToPeer(ctx context.Context, dstPeer *peer.Peer, msg *proto.EncryptedMessage) string {
+	start := time.Now()
 	sendResultChan := make(chan error, 1)
 	go func() {
 		select {
