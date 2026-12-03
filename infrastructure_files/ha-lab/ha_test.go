@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
@@ -113,8 +114,24 @@ func TestManagementInPlace(t *testing.T) {
 	a := mgmt.NewManagementServiceClient(conn(t, config(t, "NB_HA_MANAGEMENT_A")))
 	stable := config(t, "NB_HA_HTTP")
 	edge := mgmt.NewManagementServiceClient(conn(t, config(t, "NB_HA_EDGE")))
-	_, err := publicKey(ctx, edge)
-	require.NoError(t, err, "Management gRPC through Traefik")
+	if stage == "rollback" {
+		stockKey, err := publicKey(ctx, a)
+		require.NoError(t, err, "direct stock Management gRPC after rollback")
+		// The Deployment can be ready before Traefik applies the EndpointSlice update.
+		started := time.Now()
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			key, err := publicKey(probeCtx, edge)
+			if assert.NoError(collect, err) {
+				assert.Equal(collect, stockKey, key)
+			}
+		}, 10*time.Second, 200*time.Millisecond, "Traefik must serve the restored stock Management")
+		t.Logf("stock Management gRPC reached through Traefik after %s", time.Since(started).Round(time.Millisecond))
+	} else {
+		_, err := publicKey(ctx, edge)
+		require.NoError(t, err, "Management gRPC through Traefik")
+	}
 	path := config(t, "NB_HA_FIXTURE")
 	data := fixture{Peers: make(map[string]string)}
 	if stage == "seed" {
@@ -179,7 +196,7 @@ func TestManagementInPlace(t *testing.T) {
 		for hostname, identity := range data.Peers {
 			require.Equal(t, identity, peerIdentity(t, ctx, apiClient, hostname))
 		}
-		require.NoError(t, enroll(ctx, a, newPeerKey(t), "ha-"+stage+"-peer", data.SetupKey))
+		require.NoError(t, enroll(ctx, edge, newPeerKey(t), "ha-"+stage+"-peer", data.SetupKey))
 		return
 	default:
 		t.Fatalf("unknown NB_HA_STAGE %q", stage)
