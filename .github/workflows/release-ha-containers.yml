@@ -1,0 +1,99 @@
+name: Build NetBird HA containers
+
+on:
+  push:
+    tags: ["ha-images-*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the versioned images to GHCR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netbird-ha-containers
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'TheroDev-Corp/netbird-HA'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+      REGISTRY_PATH: ghcr.io/therodev-corp/netbird-ha
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Resolve release version
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^appVersion: "\([^"]*\)"$/\1/p' charts/netbird-ha/Chart.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ha\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "ha-images-$version" ]]; then
+            echo "Release tag must be ha-images-$version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - name: Install Skopeo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and smoke-test both platforms for all components
+        run: |
+          set -euo pipefail
+          for component in management signal relay; do
+            image="$REGISTRY_PATH-$component:$VERSION"
+            if [[ "$PUBLISH" == true ]] && docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+              echo "Release tag already exists for $image" >&2
+              exit 1
+            fi
+            archive="$RUNNER_TEMP/netbird-ha-$component.oci.tar"
+            docker buildx build \
+              --file infrastructure_files/ha-release/Dockerfile \
+              --platform linux/amd64,linux/arm64 --provenance=false \
+              --build-arg "COMPONENT=$component" --build-arg "VERSION=$VERSION" --build-arg "REVISION=$GITHUB_SHA" \
+              --tag "$image" --output "type=oci,dest=$archive" .
+            for arch in amd64 arm64; do
+              local_image="netbird-ha-$component:check-$arch"
+              skopeo --override-os linux --override-arch "$arch" copy \
+                "oci-archive:$archive" "docker-daemon:$local_image"
+              test "$(docker image inspect "$local_image" --format '{{.Os}}/{{.Architecture}}')" = "linux/$arch"
+              timeout 45s docker run --rm --network none --platform "linux/$arch" "$local_image" --help >/dev/null
+              echo "$component linux/$arch smoke test passed" | tee -a "$GITHUB_STEP_SUMMARY"
+              docker image rm "$local_image"
+            done
+          done
+      - name: Publish and verify the three image indexes
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          for component in management signal relay; do
+            image="$REGISTRY_PATH-$component:$VERSION"
+            skopeo copy --all --preserve-digests --dest-authfile "$HOME/.docker/config.json" \
+              "oci-archive:$RUNNER_TEMP/netbird-ha-$component.oci.tar" "docker://$image"
+            docker buildx imagetools inspect --raw "$image" |
+              jq -e '(.manifests | map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64","linux/arm64"]'
+            {
+              echo '~~~'
+              docker buildx imagetools inspect "$image"
+              echo '~~~'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
