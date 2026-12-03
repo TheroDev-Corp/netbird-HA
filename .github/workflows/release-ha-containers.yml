@@ -50,31 +50,84 @@ jobs:
             echo "revision=$revision"
           } >> "$GITHUB_OUTPUT"
 
-  release-lint:
-    if: github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/release/')
-    needs: source
-    uses: ./.github/workflows/golangci-lint.yml
-    permissions:
-      contents: read
-      pull-requests: read
+  lint:
+    name: Go lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcap-dev
+      - uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9.2.1
+        with:
+          version: v2.15.0
+          args: >-
+            --timeout=12m
+            ./combined/...
+            ./management/...
+            ./shared/management/...
+            ./signal/...
+            ./shared/signal/...
+            ./relay/...
+            ./infrastructure_files/ha-lab/...
 
-  release-tests:
-    if: github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/release/')
-    needs: source
-    uses: ./.github/workflows/golang-test-linux.yml
-    permissions:
-      contents: read
+  tests:
+    name: Go tests (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: management-sqlite
+            store: sqlite
+          - suite: management-postgres
+            store: postgres
+          - suite: combined-signal-relay
+            store: ''
+    env:
+      CI: 'true'
+      CGO_ENABLED: '1'
+      NETBIRD_STORE_ENGINE: ${{ matrix.store }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Test Management HA packages
+        if: matrix.store != ''
+        run: |
+          set -o pipefail
+          go test -json -tags=devcert -exec 'sudo --preserve-env=CI,NETBIRD_STORE_ENGINE' -timeout 12m \
+            ./management/internals/controllers/network_map/... \
+            ./management/internals/server/... \
+            ./management/internals/shared/grpc/... \
+            ./management/internals/modules/mcpapi/... \
+            | go run ./tools/gotestsummary
+      - name: Test Combined, Signal and Relay
+        if: matrix.store == ''
+        run: |
+          set -o pipefail
+          go test -json -race -timeout 12m ./combined/... ./signal/... ./shared/signal/... ./relay/... \
+            | go run ./tools/gotestsummary
 
   images:
     needs: source
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        include: >-
+          ${{ fromJSON(github.ref_type == 'tag'
+            && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]'
+            || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
@@ -164,6 +217,7 @@ jobs:
           sh infrastructure_files/ha-lab/verify-kind.sh
 
   indexes:
+    if: github.ref_type == 'tag'
     needs: images
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -192,8 +246,7 @@ jobs:
               jq -e '(.manifests | map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64","linux/arm64"]'
             tar -C "$layout" -cf "$RUNNER_TEMP/ha-indexes/$component.tar" blobs index.json oci-layout
           done
-      - if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ha-release-indexes
           path: ${{ runner.temp }}/ha-indexes/*.tar
@@ -203,7 +256,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'TheroDev-Corp/netbird-HA'
-    needs: [source, release-lint, release-tests, kind, indexes]
+    needs: [source, lint, tests, kind, indexes]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

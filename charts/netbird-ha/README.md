@@ -88,9 +88,10 @@ connections can outlive a control-plane reconnect. The one-node lab does not est
 
 ## Container release
 
-NetBird HA CI validates pull requests and builds the three images on GitHub's
-Linux amd64 and arm64 runners. It runs the Helm and active-active acceptance
-checks on one kind control-plane node.
+NetBird HA CI runs Go lint and control-plane tests on Linux. Pull requests
+build the three amd64 images for Helm and active-active acceptance on one
+kind control-plane node. Release tags also build and smoke-test arm64 images
+on a native GitHub runner.
 
 Push the exact Git tag from its stable release branch to publish. For
 `0.84.1-ha` the source must be in `release/0.84` and the chart's `appVersion`
