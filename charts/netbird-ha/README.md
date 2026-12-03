@@ -1,0 +1,123 @@
+# NetBird Community HA
+
+The chart installs two Management replicas, two Signal replicas and one
+workload and Service for each independently addressed Relay. Management uses
+the Combined binary in Management-only mode. The configured remote Signal,
+Relay and STUN addresses disable the embedded instances.
+
+## Configure an installation
+
+Provide an existing PostgreSQL database and Redis endpoint. Management uses
+the same PostgreSQL DSN for network state, activity, access logs and the
+embedded Dex store. Both control-plane workloads use the same Redis endpoint.
+Redis needs Lua, Pub/Sub and subscription introspection. Set `topologySpreadPolicy: DoNotSchedule` to require two eligible hosts
+for production placement. The default `ScheduleAnyway` allows the one-node
+laboratory and can colocate pods when the cluster has insufficient capacity.
+
+Create an existing Kubernetes Secret in the release namespace. Keep its values
+outside Helm values and Helm release history. The key names below can be
+overridden with `secrets.keys`.
+
+| Default Secret key | Value |
+|---|---|
+| `postgres-dsn` | PostgreSQL DSN, including the deployment's TLS settings |
+| `redis-url` | Shared `redis://` or `rediss://` URL |
+| `store-encryption-key` | Existing database encryption key for in-place migration |
+| `session-cookie-key` | Existing embedded IdP session cookie encryption key when migrating |
+| `management-wireguard-key` | Dedicated private transport key generated with `wg genkey`, kept stable across HA rollouts |
+| `relay-auth-secret` | Shared secret used by Management to sign Relay tokens |
+
+Keep `management.publicURL` and `management.issuer` aligned with the existing
+deployment. Set `management.trustedProxyCIDRs` to the addresses or networks of
+the ingress that is authorized to supply forwarded client IPs. Configure the
+external dashboard against these same endpoints if you use it.
+
+Example values with an existing Traefik ingress and external UDP STUN:
+
+```yaml
+secrets:
+  existingSecret: netbird-ha-secrets
+management:
+  publicURL: https://access.example.com
+  trustedProxyCIDRs: [10.42.0.0/24]
+traefik:
+  enabled: true
+  tlsSecretName: netbird-public-tls
+relay:
+  instances:
+    - publicURL: rels://relay-a.example.com:443
+      stunURI: stun:stun-a.example.com:3478
+    - publicURL: rels://relay-b.example.com:443
+      stunURI: stun:stun-b.example.com:3478
+```
+
+With Traefik enabled, install its IngressRoute CRD in advance and provide DNS
+and TLS for the Management, Signal and Relay hostnames. Management and Signal
+can share an HTTPS origin. Traefik uses pod endpoints and h2c backends for
+native gRPC, and routes the WebSocket fallback separately. The optional
+IngressRoute carries Management API and embedded Dex paths, leaving the
+dashboard root to the existing dashboard route.
+
+Relay instances use individual stable Services. Preserve their order when
+changing values because the workload and Service names use the list index.
+With `relay.serviceType: LoadBalancer`, point each STUN address at its matching
+external UDP Service. Set per-instance `serviceAnnotations` where the load
+balancer controller needs a specific address or DNS setting. With ClusterIP, provide a separate reachable STUN service
+or UDP proxy. At the TLS-terminating HTTP ingress the chart exposes Relay over
+WebSocket. A direct QUIC Relay requires a separate TLS and UDP setup.
+
+```sh
+helm lint charts/netbird-ha --strict -f production-values.yaml
+helm upgrade --install netbird-ha charts/netbird-ha -n netbird \
+  -f production-values.yaml --wait
+```
+
+For an in-place migration, keep the same database, encryption key, issuer and
+cookie key. Back up PostgreSQL and capture the current routes and deployment
+before moving any traffic. Bring the HA workloads to readiness before routing
+traffic to them, and preserve the old deployment and database snapshot for
+rollback. Stock Management generates a new transport key on startup. A client
+with a cached key must fetch the current key again across the initial cutover.
+The earlier rehearsal covered Community 0.84.1. A deployment starting from
+0.83.2 needs its own migration rehearsal before switching production traffic.
+
+Management uses an ordered StatefulSet so the first replica can finish initial
+PostgreSQL schema creation before the second starts. Signal uses a rolling
+Deployment. Both workloads have an endpoint-drain window. Existing overlay
+connections can outlive a control-plane reconnect. The one-node lab does not establish a multi-host recovery time.
+
+## Container release
+
+The **Build NetBird HA containers** workflow builds the chart's
+`appVersion` for `linux/amd64` and `linux/arm64`. It builds all three OCI
+archives before the optional publishing step. The initial version is
+`0.84.1-ha.1` for the following images.
+
+- `ghcr.io/therodev-corp/netbird-ha-management`
+- `ghcr.io/therodev-corp/netbird-ha-signal`
+- `ghcr.io/therodev-corp/netbird-ha-relay`
+
+The `ha-images-<appVersion>` Git tag starts a release from its exact commit.
+Once the workflow is present on the default branch, a manual dispatch with
+`publish` off can also build without publishing. The workflow launches each
+architecture with `--help` before publishing. It records the OCI index digests
+and requires exactly `linux/amd64` and `linux/arm64` in each published index.
+Pin each component with `management.image.digest`, `signal.image.digest` and
+`relay.image.digest` to deploy the exact indexes recorded in the release.
+Chart pulls require package visibility or an `imagePullSecrets` entry. If
+publication stops partway through, check the three registry indexes before
+retrying and use a new version for the next complete release.
+
+For the local smoke run, build and load the three images into the existing
+one-node kind. Use its isolated kubeconfig.
+
+```sh
+for component in management signal relay; do
+  image="netbird-ha-local/netbird-ha-$component:kind"
+  docker buildx build --load --platform linux/amd64 \
+    -f infrastructure_files/ha-release/Dockerfile \
+    --build-arg "COMPONENT=$component" --tag "$image" .
+  kind load docker-image "$image" --name netbird-ha
+done
+sh infrastructure_files/ha-lab/verify-helm.sh
+```
