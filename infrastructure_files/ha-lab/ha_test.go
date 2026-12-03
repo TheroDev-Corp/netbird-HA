@@ -114,9 +114,9 @@ func TestManagementInPlace(t *testing.T) {
 	a := mgmt.NewManagementServiceClient(conn(t, config(t, "NB_HA_MANAGEMENT_A")))
 	stable := config(t, "NB_HA_HTTP")
 	edge := mgmt.NewManagementServiceClient(conn(t, config(t, "NB_HA_EDGE")))
-	if stage == "rollback" {
+	if stage == "seed" || stage == "rollback" {
 		stockKey, err := publicKey(ctx, a)
-		require.NoError(t, err, "direct stock Management gRPC after rollback")
+		require.NoError(t, err, "direct stock Management gRPC during %s", stage)
 		// The Deployment can be ready before Traefik applies the EndpointSlice update.
 		started := time.Now()
 		require.EventuallyWithT(t, func(collect *assert.CollectT) {
@@ -126,8 +126,8 @@ func TestManagementInPlace(t *testing.T) {
 			if assert.NoError(collect, err) {
 				assert.Equal(collect, stockKey, key)
 			}
-		}, 10*time.Second, 200*time.Millisecond, "Traefik must serve the restored stock Management")
-		t.Logf("stock Management gRPC reached through Traefik after %s", time.Since(started).Round(time.Millisecond))
+		}, 10*time.Second, 200*time.Millisecond, "Traefik must serve stock Management during %s", stage)
+		t.Logf("stock Management gRPC reached through Traefik after %s during %s", time.Since(started).Round(time.Millisecond), stage)
 	} else {
 		_, err := publicKey(ctx, edge)
 		require.NoError(t, err, "Management gRPC through Traefik")
