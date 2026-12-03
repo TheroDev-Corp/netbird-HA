@@ -30,7 +30,11 @@ management:
   trustedProxyCIDRs: ["127.0.0.1/32", "::1/128"]
   enableMCP: false
   enableSetupPAT: false
-  disableGeolocation: true
+  # Management replicas share the geolocation databases through the HA Redis endpoint.
+  disableGeolocation: false
+  # Optional HTTPS mirror and ConfigMap of additional trusted PEM certificates.
+  geolocationSourceURL: ""
+  geolocationCAConfigMap: ""
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 1Gi}

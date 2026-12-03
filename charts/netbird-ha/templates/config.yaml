@@ -27,7 +27,7 @@ data:
       exposedAddress: {{ $url | quote }}
       dataDir: "/var/lib/netbird"
       disableAnonymousMetrics: true
-      disableGeoliteUpdate: true
+      disableGeoliteUpdate: {{ .Values.management.disableGeolocation }}
       signalUri: {{ $signal | quote }}
       reverseProxy:
         trustedHTTPProxies: {{ .Values.management.trustedProxyCIDRs | toJson }}

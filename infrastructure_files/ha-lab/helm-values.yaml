@@ -6,6 +6,8 @@ secrets:
 management:
   publicURL: http://nb-ha-management.netbird-ha-lab.svc.cluster.local:8080
   enableSetupPAT: true
+  geolocationSourceURL: https://geo-origin:8443
+  geolocationCAConfigMap: geo-origin-ca
   image: {tag: kind, pullPolicy: Never}
 
 signal:

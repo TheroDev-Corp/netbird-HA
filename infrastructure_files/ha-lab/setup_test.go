@@ -84,6 +84,9 @@ func TestFreshSetupAcrossManagementPods(t *testing.T) {
 	}
 	checkCounts(1, 0, 0)
 	bearer := signInThroughDex(t, ctx, "http://nb-ha-management.netbird-ha-lab.svc.cluster.local:8080/oauth2", a, b, req.Email, req.Password)
+	if file := os.Getenv("NB_HA_OWNER_TOKEN_FILE"); file != "" {
+		require.NoError(t, os.WriteFile(file, []byte(bearer), 0o600))
+	}
 	for _, endpoint := range endpoints {
 		users, err := rest.NewWithBearerToken(endpoint, bearer).Users.List(ctx)
 		require.NoError(t, err)

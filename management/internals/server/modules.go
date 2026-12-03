@@ -21,6 +21,7 @@ import (
 	recordsManager "github.com/netbirdio/netbird/management/internals/modules/zones/records/manager"
 	"github.com/netbirdio/netbird/management/server"
 	"github.com/netbirdio/netbird/management/server/account"
+	"github.com/netbirdio/netbird/management/server/cache"
 	"github.com/netbirdio/netbird/management/server/geolocation"
 	"github.com/netbirdio/netbird/management/server/groups"
 	"github.com/netbirdio/netbird/management/server/idp"
@@ -45,7 +46,14 @@ func (s *BaseServer) GeoLocationManager() geolocation.Geolocation {
 	}
 
 	return Create(s, func() geolocation.Geolocation {
-		geo, err := geolocation.NewGeolocation(context.Background(), s.Config.Datadir, !s.disableGeoliteUpdate)
+		var geo geolocation.Geolocation
+		var err error
+		if os.Getenv("NB_MANAGEMENT_HA_ENABLED") == "true" && !s.disableGeoliteUpdate {
+			geo, err = geolocation.NewSharedGeolocation(context.Background(), s.Config.Datadir,
+				cache.GetAddrFromEnv(), os.Getenv(geolocation.SourceURLEnv))
+		} else {
+			geo, err = geolocation.NewGeolocation(context.Background(), s.Config.Datadir, !s.disableGeoliteUpdate)
+		}
 		if err != nil {
 			log.Fatalf("could not initialize geolocation service: %v", err)
 		}

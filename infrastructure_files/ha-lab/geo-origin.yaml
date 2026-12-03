@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: geo-origin
+spec:
+  selector: {app: geo-origin}
+  ports:
+    - port: 8443
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: geo-origin
+  labels: {app: geo-origin}
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: origin
+      image: python:3.13-alpine
+      command: [python, /fixture/geo-origin.py]
+      readinessProbe:
+        tcpSocket: {port: 8443}
+        periodSeconds: 1
+      volumeMounts:
+        - {name: fixture, mountPath: /fixture, readOnly: true}
+        - {name: certificate, mountPath: /tls, readOnly: true}
+  volumes:
+    - name: fixture
+      configMap: {name: geo-origin-fixture}
+    - name: certificate
+      secret: {secretName: geo-origin-tls}

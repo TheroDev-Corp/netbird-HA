@@ -6,8 +6,9 @@ lab=infrastructure_files/ha-lab
 namespace=netbird-ha-lab
 chart=charts/netbird-ha
 : "${KUBECONFIG:?set KUBECONFIG to the isolated local kind kubeconfig}"
-test "$(kubectl config current-context)" = kind-netbird-ha
-test "$(kubectl get nodes -o name)" = node/netbird-ha-control-plane
+cluster=${NB_HA_KIND_CLUSTER:-netbird-ha}
+test "$(kubectl config current-context)" = "kind-$cluster"
+test "$(kubectl get nodes -o name)" = "node/$cluster-control-plane"
 
 tmp=$(mktemp -d)
 forward_pid=
@@ -26,7 +27,7 @@ cleanup() {
     fi
     rm -f "$tmp"/forward.log "$tmp"/request "$tmp"/key-* "$tmp"/postgres-dsn \
         "$tmp"/redis-url "$tmp"/store-encryption-key "$tmp"/session-cookie-key \
-        "$tmp"/management-wireguard-key "$tmp"/relay-auth-secret
+        "$tmp"/management-wireguard-key "$tmp"/relay-auth-secret "$tmp"/geo.crt "$tmp"/geo.key "$tmp"/owner-token
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -97,6 +98,28 @@ sys.stdout.buffer.write(key)
     done
 }
 
+check_geo() {
+    city=$1
+    expected=$(python3 - "$city" <<'PY'
+import hashlib, pathlib, sys
+data = pathlib.Path("management/server/testdata/GeoLite2-City_20240305.mmdb").read_bytes()
+old, new = "Linköping".encode(), sys.argv[1].encode()
+assert data.count(old) == 1 and len(old) == len(new)
+print(hashlib.sha256(data.replace(old, new)).hexdigest())
+PY
+)
+    for pod in nb-ha-management-0 nb-ha-management-1; do
+        k exec "$pod" -c management -- find /var/lib/netbird -name '*.mmdb' -exec sha256sum '{}' ';' |
+            grep -q "^$expected " || return 1
+        forward "$pod" 8080
+        printf 'header = "Authorization: Bearer %s"\n' "$(cat "$tmp/owner-token")" |
+            curl --config - --fail --silent --show-error --max-time 5 \
+            "http://127.0.0.1:$port/api/locations/countries/SE/cities" |
+            python3 -c 'import json, sys; sys.exit(not any(c["city_name"] == sys.argv[1] for c in json.load(sys.stdin)))' "$city" || return 1
+    done
+    stop_forward
+}
+
 helm lint "$chart" --strict -f "$lab/helm-values.yaml"
 kubectl create namespace "$namespace"
 owns_namespace=true
@@ -118,6 +141,14 @@ for instance in postgres redis; do
     fi
 done
 umask 077
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=geo-origin' \
+    -addext 'subjectAltName=DNS:geo-origin' -keyout "$tmp/geo.key" -out "$tmp/geo.crt" 2>/dev/null
+k create configmap geo-origin-fixture --from-file="$lab/geo-origin.py" \
+    --from-file=management/server/testdata/GeoLite2-City_20240305.mmdb
+k create configmap geo-origin-ca --from-file=ca.pem="$tmp/geo.crt"
+k create secret tls geo-origin-tls --cert="$tmp/geo.crt" --key="$tmp/geo.key"
+k apply -f "$lab/geo-origin.yaml"
+k wait --for=condition=Ready pod/geo-origin --timeout=120s
 python3 - "$tmp" <<'PY'
 import base64
 from pathlib import Path
@@ -163,11 +194,27 @@ setup_a="127.0.0.1:$port"
         pg_pod=$(k get pods -l app=postgres -o jsonpath='{.items[0].metadata.name}')
         forward "$pg_pod" 5432
         NB_HA_STAGE=fresh-setup NB_HA_MANAGEMENT_A="$setup_a" NB_HA_MANAGEMENT_B="$setup_b" \
-            NB_HA_SETUP_POSTGRES="127.0.0.1:$port" \
+            NB_HA_SETUP_POSTGRES="127.0.0.1:$port" NB_HA_OWNER_TOKEN_FILE="$tmp/owner-token" \
             go test -p "${GOMAXPROCS:-2}" -count=1 -v -run '^TestFreshSetupAcrossManagementPods$' "./$lab"
     )
 )
 stop_forward
+check_geo Linköping
+k exec geo-origin -- touch /tmp/updated
+checked=$(k exec deployment/redis -- redis-cli --raw --scan --pattern 'netbird:ha:v1:geolocation:*:checked')
+test "$(k exec deployment/redis -- redis-cli --raw DEL "$checked")" = 1
+deadline=$(($(date +%s) + 150))
+until check_geo Vasterstad; do
+    test "$(date +%s)" -lt "$deadline" || { echo "Both Management pods must serve the updated geolocation release" >&2; exit 1; }
+    sleep 2
+done
+for archive in 'GeoLite2-City/download?suffix=tar.gz' 'GeoLite2-City-CSV/download?suffix=zip'; do
+    test "$(k logs geo-origin | grep -Fc "GET /$archive HTTP/1.1\" 200")" -eq 2
+done
+echo "Both running Management pods adopted the updated MMDB and city catalogue with one download per release"
+k exec geo-origin -- touch /tmp/offline
+geo_requests=$(k logs geo-origin | wc -l)
+geo_uids=$(k get pods -l app.kubernetes.io/component=management -o jsonpath='{.items[*].metadata.uid}')
 cp "$tmp/key-0" "$tmp/key-original"
 echo "Installed two Management, two Signal and two independently addressed Relay pods"
 
@@ -179,6 +226,12 @@ helm upgrade nb-ha "$chart" -n "$namespace" -f "$lab/helm-values.yaml" \
 k rollout status statefulset/nb-ha-management --timeout=90s
 k rollout status deployment/nb-ha-signal --timeout=90s
 check_release
+check_geo Vasterstad
+for uid in $geo_uids; do
+    test -z "$(k get pods -l app.kubernetes.io/component=management -o jsonpath='{.items[*].metadata.uid}' | grep -F "$uid")"
+done
+test "$geo_requests" -eq "$(k logs geo-origin | wc -l)"
+echo "Both replacement Management pods restored the MMDB and served the city lookup with zero origin requests"
 relay_version_path="/apis/apps/v1/namespaces/$namespace/statefulsets?watch=1&fieldSelector=metadata.name%3Dnb-ha-relay&resourceVersion=$relay_version&timeoutSeconds=2"
 k get --raw "$relay_version_path" | python3 -c '
 import json, sys

@@ -70,7 +70,7 @@ WebSocket. A direct QUIC Relay requires a separate TLS and UDP setup.
 ```sh
 helm lint charts/netbird-ha --strict -f production-values.yaml
 helm upgrade --install netbird-ha charts/netbird-ha -n netbird \
-  -f production-values.yaml --wait
+  -f production-values.yaml --wait --timeout 15m
 ```
 
 For an in-place migration, keep the same database, encryption key, issuer and
@@ -81,6 +81,48 @@ rollback. Stock Management generates a new transport key on startup. A client
 with a cached key must fetch the current key again across the initial cutover.
 The earlier rehearsal covered Community 0.84.1. A deployment starting from
 0.83.2 needs its own migration rehearsal before switching production traffic.
+
+### Shared geolocation databases
+
+Geolocation is enabled by default. On a cold Redis cache, one Management pod
+downloads and validates the GeoLite City MMDB and its matching city catalogue.
+Both pods open local readers from that Redis snapshot. A replacement pod can
+serve geolocation from a complete snapshot while the HTTPS source is offline.
+Existing installations that explicitly set `management.disableGeolocation: true`
+can enable it by setting the value to `false`.
+
+Management checks the source every six hours and polls Redis every minute.
+A successful update switches each running pod to the matching database pair.
+If an update fails, a pod with a loaded snapshot continues serving that
+generation. After loss or eviction of the shared snapshot, a new pod needs a
+healthy Redis and a reachable source to initialize geolocation. A pod starting
+while Redis is unavailable cannot restore its readers from another pod.
+Allow time on a first installation for the download and SQLite import. With
+geolocation enabled, the Management startup probe allows twelve minutes per pod.
+
+Budget Redis capacity for the uncompressed MMDB plus the generated SQLite
+catalogue, in addition to the other HA data. During refresh Redis holds both
+the active and the staging generation. The per-generation limits are 192 MiB
+for the MMDB and 128 MiB for SQLite. At those limits, two generations occupy
+640 MiB before Redis overhead, replication buffers or persistence overhead.
+Use `MEMORY USAGE` on the `netbird:ha:v1:geolocation:*:active` hash to measure
+the current generation on your Redis server.
+
+For example, release `20261013` used 69.8 MiB for the active hash on Redis 7.4
+(50,883,239 bytes of MMDB and 7,770,112 bytes of SQLite). Two releases of
+that size need about 140 MiB for their hashes during refresh. An abandoned
+staging generation expires after ten minutes.
+
+When Redis ACLs restrict commands, allow string and hash operations for
+`netbird:ha:v1:geolocation:*` (including `HSTRLEN`), Lua scripts, and
+`RENAME`, `PEXPIRE`, `PERSIST` and `UNLINK` for publishing generations.
+
+To use a mirror, set `management.geolocationSourceURL` to its HTTPS base URL.
+Its paths and SHA256 files must match the NetBird geolocation service. If the
+mirror uses a private CA, set `management.geolocationCAConfigMap` to a ConfigMap
+of trusted PEM certificates in the release namespace. These certificates join
+the Management process's system trust roots. The source URL scopes the Redis
+cache, so switching mirrors starts a separate snapshot.
 
 ### Upgrading an earlier HA chart with one Deployment per Relay
 

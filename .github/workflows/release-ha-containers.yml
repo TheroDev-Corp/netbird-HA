@@ -143,6 +143,17 @@ jobs:
       - name: Test concurrent creation of the first Dex user
         if: matrix.store == 'postgres'
         run: go test -race -count=1 -v -run '^TestFirstPostgresUser$' ./idp/dex
+      - name: Test shared geolocation snapshots with Redis
+        if: matrix.store == 'sqlite'
+        env:
+          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/ha-geolocation.log"
+          go test -race -count=1 -v -run '^TestSharedGeolocation' ./management/server/geolocation | tee "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationCache (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationCancelColdStart (' "$output"
+          grep -F -- '--- PASS: TestSharedGeolocationStalePublisher (' "$output"
 
   images:
     needs: source
