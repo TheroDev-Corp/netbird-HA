@@ -62,7 +62,7 @@ func watch(address, stopFile string) error {
 		if echoed[0] != byte(n) {
 			return fmt.Errorf("wrong heartbeat payload at %d", n)
 		}
-		fmt.Printf("sample=%d\n", n)
+		_, _ = fmt.Fprintf(os.Stdout, "sample=%d\n", n)
 		if _, err := os.Stat(stopFile); err == nil {
 			return nil
 		}

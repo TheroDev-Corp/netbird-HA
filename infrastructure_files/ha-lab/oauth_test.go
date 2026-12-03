@@ -70,7 +70,6 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 		require.NoError(t, err)
 		res, err := browser.Do(req)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = res.Body.Close() })
 		return res
 	}
 	post := func(addr string, values url.Values) *http.Response {
@@ -80,11 +79,11 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		res, err := browser.Do(req)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = res.Body.Close() })
 		return res
 	}
 
 	discovery := get(labIssuer + "/.well-known/openid-configuration")
+	defer discovery.Body.Close()
 	require.Equal(t, http.StatusOK, discovery.StatusCode)
 	var meta struct {
 		Auth  string `json:"authorization_endpoint"`
@@ -97,10 +96,12 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 		"client_id": {"netbird-cli"}, "redirect_uri": {cliRedirect}, "response_type": {"code"},
 		"scope": {"openid profile email"}, "state": {state}, "code_challenge": {oauth2.S256ChallengeFromVerifier(verifier)}, "code_challenge_method": {"S256"},
 	}
-	page := get(meta.Auth + "?" + query.Encode())
+	pageURL := meta.Auth + "?" + query.Encode()
 	for range 4 {
-		require.Equal(t, http.StatusOK, page.StatusCode)
+		page := get(pageURL)
 		body, err := io.ReadAll(page.Body)
+		_ = page.Body.Close()
+		require.Equal(t, http.StatusOK, page.StatusCode)
 		require.NoError(t, err)
 		if strings.Contains(string(body), `name="password"`) {
 			matches := loginForm.FindStringSubmatch(string(body))
@@ -112,6 +113,7 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 			// Submit credentials on B and redeem the code on A using the same issuer.
 			browser.Transport = bTransport
 			redirect := post(action.String(), url.Values{"login": {labEmail}, "password": {labPassword}})
+			_ = redirect.Body.Close()
 			location, err := redirect.Location()
 			require.NoError(t, err, "Dex submitted form did not redirect (HTTP %d)", redirect.StatusCode)
 			require.Equal(t, "localhost:53000", location.Host)
@@ -124,11 +126,13 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 				"grant_type": {"authorization_code"}, "client_id": {"netbird-cli"}, "redirect_uri": {cliRedirect},
 				"code": {code}, "code_verifier": {verifier},
 			})
-			require.Equal(t, http.StatusOK, token.StatusCode)
 			var result struct {
 				AccessToken string `json:"access_token"`
 			}
-			require.NoError(t, json.NewDecoder(token.Body).Decode(&result))
+			decodeErr := json.NewDecoder(token.Body).Decode(&result)
+			_ = token.Body.Close()
+			require.Equal(t, http.StatusOK, token.StatusCode)
+			require.NoError(t, decodeErr)
 			require.NotEmpty(t, result.AccessToken, "replica A did not exchange the code issued by B")
 			_, err = rest.NewWithBearerToken("http://"+b, result.AccessToken).Peers.List(ctx)
 			require.NoError(t, err, "Management B rejected a Bearer token issued by A")
@@ -138,7 +142,7 @@ func TestOAuthAcrossManagementPods(t *testing.T) {
 		require.Len(t, matches, 2, "Dex did not provide the local connector")
 		link, err := page.Request.URL.Parse(html.UnescapeString(matches[1]))
 		require.NoError(t, err)
-		page = get(link.String())
+		pageURL = link.String()
 	}
 	t.Fatal("Dex did not reach its password form")
 }

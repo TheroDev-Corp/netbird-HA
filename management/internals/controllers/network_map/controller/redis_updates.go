@@ -78,7 +78,7 @@ func (c *Controller) StartRedisUpdates(ctx context.Context, address string) (fun
 	}
 	updates, ok := c.peersUpdateManager.(*update_channel.PeersUpdateManager)
 	if !ok {
-		return nil, fmt.Errorf("Management HA requires session-aware update channels")
+		return nil, fmt.Errorf("management HA requires session-aware update channels")
 	}
 	r := &redisMapUpdates{client: redis.NewClient(options), instance: uuid.NewString(), updates: updates}
 	ctx, cancel := context.WithCancel(ctx)

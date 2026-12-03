@@ -825,11 +825,12 @@ func logEnvVars() {
 			key, _, _ := strings.Cut(env, "=")
 			value := os.Getenv(key)
 			keyLower := strings.ToLower(key)
-			if key == mgmtServer.ManagementHAWireGuardKeyEnv {
+			switch {
+			case key == mgmtServer.ManagementHAWireGuardKeyEnv:
 				value = "****"
-			} else if strings.Contains(keyLower, "secret") || strings.Contains(keyLower, "key") || strings.Contains(keyLower, "password") {
+			case strings.Contains(keyLower, "secret") || strings.Contains(keyLower, "key") || strings.Contains(keyLower, "password"):
 				value = maskSecret(value)
-			} else if strings.Contains(keyLower, "dsn") {
+			case strings.Contains(keyLower, "dsn"):
 				value = maskDSNPassword(value)
 			}
 			log.Debugf("  %s=%s", key, value)

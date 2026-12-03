@@ -181,7 +181,7 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 		key, err := wgtypes.ParseKey(os.Getenv(ManagementHAWireGuardKeyEnv))
 		if err != nil || key == (wgtypes.Key{}) {
 			cancel()
-			return fmt.Errorf("Management HA requires a valid private WireGuard key in %s", ManagementHAWireGuardKeyEnv)
+			return fmt.Errorf("management HA requires a valid private WireGuard key in %s", ManagementHAWireGuardKeyEnv)
 		}
 		s.haWireGuardKey = key
 	}
@@ -207,15 +207,15 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 	}()
 	if os.Getenv("NB_MANAGEMENT_HA_ENABLED") == "true" {
 		if s.Store().GetStoreEngine() != types.PostgresStoreEngine {
-			return fmt.Errorf("Management HA requires PostgreSQL")
+			return fmt.Errorf("management HA requires PostgreSQL")
 		}
 		address := cache.GetAddrFromEnv()
 		if address == "" {
-			return fmt.Errorf("Management HA requires NB_CACHE_REDIS_ADDRESS")
+			return fmt.Errorf("management HA requires NB_CACHE_REDIS_ADDRESS")
 		}
 		controller, ok := s.NetworkMapController().(*nmapcontroller.Controller)
 		if !ok {
-			return fmt.Errorf("Management HA requires the Community network map controller")
+			return fmt.Errorf("management HA requires the Community network map controller")
 		}
 		stop, err := controller.StartRedisUpdates(srvCtx, address)
 		if err != nil {
