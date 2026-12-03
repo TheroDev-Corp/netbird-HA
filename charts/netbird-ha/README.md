@@ -186,8 +186,9 @@ kind control-plane node. Release tags also build and smoke-test arm64 images
 on a native GitHub runner.
 
 Push the exact Git tag from its stable release branch to publish. For
-`0.84.1-ha` the source must be in `release/0.84` and the chart's `appVersion`
-must match the tag. The tag run also runs lint and Linux tests before it
+`0.84.1-ha.2` the source must be in `release/0.84` and the chart's
+`appVersion` must match the tag. The suffix `.2` identifies an HA revision
+of upstream NetBird 0.84.1. The tag run runs lint and Linux tests before it
 publishes a multi-platform OCI index for each image.
 
 - `ghcr.io/therodev-corp/netbird-ha-management`
