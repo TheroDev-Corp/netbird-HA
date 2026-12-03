@@ -42,6 +42,7 @@ import (
 const defaultNetworkMapDataBufferInterval = 100 * time.Millisecond
 
 type Controller struct {
+	ha      atomic.Pointer[redisMapUpdates]
 	repo    Repository
 	metrics *metrics
 	// This should not be here, but we need to maintain it for the time being
@@ -124,6 +125,9 @@ func (c *Controller) OnPeerConnected(ctx context.Context, accountID string, peer
 
 	c.EphemeralPeersManager.OnPeerConnected(ctx, peer)
 
+	if ha := c.ha.Load(); ha != nil {
+		return ha.updates.CreateHAChannel(ctx, peerID), nil
+	}
 	return c.peersUpdateManager.CreateChannel(ctx, peerID), nil
 }
 
@@ -185,6 +189,11 @@ func (c *Controller) CountStreams() int {
 }
 
 func (c *Controller) sendUpdateAccountPeers(ctx context.Context, accountID string, reason types.UpdateReason) error {
+	c.publishMapUpdate(ctx, mapUpdateEvent{Account: accountID, Reason: reason})
+	return c.updateLocalAccountPeers(ctx, accountID, reason)
+}
+
+func (c *Controller) updateLocalAccountPeers(ctx context.Context, accountID string, reason types.UpdateReason) error {
 	log.WithContext(ctx).Tracef("updating peers for account %s from %s", accountID, util.GetCallerName())
 
 	if nmData := c.getNetworkMapData(ctx, accountID); nmData != nil {
@@ -622,6 +631,11 @@ func (c *Controller) UpdateAffectedPeers(ctx context.Context, accountID string, 
 }
 
 func (c *Controller) sendUpdateForAffectedPeers(ctx context.Context, accountID string, peerIDs []string, reason types.UpdateReason) error {
+	c.publishMapUpdate(ctx, mapUpdateEvent{Account: accountID, Peers: peerIDs, Reason: reason})
+	return c.updateLocalAffectedPeers(ctx, accountID, peerIDs, reason)
+}
+
+func (c *Controller) updateLocalAffectedPeers(ctx context.Context, accountID string, peerIDs []string, reason types.UpdateReason) error {
 	log.WithContext(ctx).Tracef("sendUpdateForAffectedPeers: account %s, %d affected peers: %v (caller: %s)", accountID, len(peerIDs), peerIDs, util.GetCallerName())
 
 	if !c.hasConnectedPeers(peerIDs) {
@@ -1324,6 +1338,14 @@ func (c *Controller) OnPeersAdded(ctx context.Context, accountID string, peerIDs
 }
 
 func (c *Controller) OnPeersDeleted(ctx context.Context, accountID string, peerIDs []string, affectedPeerIDs []string) error {
+	if ha := c.ha.Load(); ha != nil {
+		c.invalidateHASessions(ctx, ha, accountID, peerIDs)
+		if len(affectedPeerIDs) == 0 {
+			return nil
+		}
+		return c.BufferUpdateAffectedPeers(ctx, accountID, affectedPeerIDs, types.UpdateReason{Resource: types.UpdateResourcePeer, Operation: types.UpdateOperationDelete})
+	}
+
 	network, err := c.repo.GetAccountNetwork(ctx, accountID)
 	if err != nil {
 		return err
@@ -1336,23 +1358,7 @@ func (c *Controller) OnPeersDeleted(ctx context.Context, accountID string, peerI
 
 	dnsFwdPort := computeForwarderPort(peers, network_map.DnsForwarderPortMinVersion)
 	for _, peerID := range peerIDs {
-		c.peersUpdateManager.SendUpdate(ctx, peerID, &network_map.UpdateMessage{
-			Update: &proto.SyncResponse{
-				RemotePeers:        []*proto.RemotePeerConfig{},
-				RemotePeersIsEmpty: true,
-				NetworkMap: &proto.NetworkMap{
-					Serial:               network.CurrentSerial(),
-					RemotePeers:          []*proto.RemotePeerConfig{},
-					RemotePeersIsEmpty:   true,
-					FirewallRules:        []*proto.FirewallRule{},
-					FirewallRulesIsEmpty: true,
-					DNSConfig: &proto.DNSConfig{
-						ForwarderPort: dnsFwdPort, //nolint:staticcheck
-					},
-				},
-			},
-			MessageType: network_map.MessageTypeNetworkMap,
-		})
+		c.peersUpdateManager.SendUpdate(ctx, peerID, emptyPeerMap(network.CurrentSerial(), dnsFwdPort, network_map.MessageTypeNetworkMap))
 		c.peersUpdateManager.CloseChannel(ctx, peerID)
 	}
 
@@ -1361,6 +1367,26 @@ func (c *Controller) OnPeersDeleted(ctx context.Context, accountID string, peerI
 		return nil
 	}
 	return c.BufferUpdateAffectedPeers(ctx, accountID, affectedPeerIDs, types.UpdateReason{Resource: types.UpdateResourcePeer, Operation: types.UpdateOperationDelete})
+}
+
+func emptyPeerMap(serial uint64, dnsFwdPort int64, messageType network_map.MessageType) *network_map.UpdateMessage {
+	return &network_map.UpdateMessage{
+		Update: &proto.SyncResponse{
+			RemotePeers:        []*proto.RemotePeerConfig{},
+			RemotePeersIsEmpty: true,
+			NetworkMap: &proto.NetworkMap{
+				Serial:               serial,
+				RemotePeers:          []*proto.RemotePeerConfig{},
+				RemotePeersIsEmpty:   true,
+				FirewallRules:        []*proto.FirewallRule{},
+				FirewallRulesIsEmpty: true,
+				DNSConfig: &proto.DNSConfig{
+					ForwarderPort: dnsFwdPort, //nolint:staticcheck
+				},
+			},
+		},
+		MessageType: messageType,
+	}
 }
 
 // GetNetworkMap returns Network map for a given peer (omits original peer from the Peers result)
@@ -1409,6 +1435,10 @@ func (c *Controller) GetNetworkMap(ctx context.Context, peerID string) (*types.N
 }
 
 func (c *Controller) DisconnectPeers(ctx context.Context, accountId string, peerIDs []string) {
+	if ha := c.ha.Load(); ha != nil {
+		c.invalidateHASessions(ctx, ha, accountId, peerIDs)
+		return
+	}
 	c.peersUpdateManager.CloseChannels(ctx, peerIDs)
 }
 

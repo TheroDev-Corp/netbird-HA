@@ -3,6 +3,7 @@ package agentnetwork
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -1348,4 +1349,15 @@ func TestDiscoveryHost(t *testing.T) {
 			assert.Equal(t, tc.want, discoveryHost(tc.entry, tc.upstream))
 		})
 	}
+}
+
+func TestCompleteClusterReportsPartialRead(t *testing.T) {
+	ctx := t.Context()
+	st := store.NewMockStore(gomock.NewController(t))
+	st.EXPECT().GetAgentNetworkSettingsByProxyAddress(ctx, store.LockingStrengthNone, testCluster).Return([]*types.Settings{newSynthTestSettings()}, nil)
+	unavailable := errors.New("account service unavailable")
+	st.EXPECT().GetAgentNetworkSettings(ctx, store.LockingStrengthNone, testAccountID).Return(nil, unavailable)
+	mappings, err := SynthesizeCompleteCluster(ctx, st, testCluster)
+	require.ErrorIs(t, err, unavailable)
+	require.Nil(t, mappings, "a partial snapshot must not be used for deleting mappings")
 }

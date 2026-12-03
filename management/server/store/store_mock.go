@@ -983,6 +983,20 @@ func (mr *MockStoreMockRecorder) ExecuteInTransaction(ctx, f any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExecuteInTransaction", reflect.TypeOf((*MockStore)(nil).ExecuteInTransaction), ctx, f)
 }
 
+// ExpirePendingPeerJobs mocks base method.
+func (m *MockStore) ExpirePendingPeerJobs(ctx context.Context, before time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExpirePendingPeerJobs", ctx, before)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ExpirePendingPeerJobs indicates an expected call of ExpirePendingPeerJobs.
+func (mr *MockStoreMockRecorder) ExpirePendingPeerJobs(ctx, before any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExpirePendingPeerJobs", reflect.TypeOf((*MockStore)(nil).ExpirePendingPeerJobs), ctx, before)
+}
+
 // FillUserEmailAndName mocks base method.
 func (m *MockStore) FillUserEmailAndName(ctx context.Context, accountID, userID, email, name string) error {
 	m.ctrl.T.Helper()
@@ -3259,6 +3273,21 @@ func (mr *MockStoreMockRecorder) HasGatewayEndpointByOtherAccount(ctx, host, acc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasGatewayEndpointByOtherAccount", reflect.TypeOf((*MockStore)(nil).HasGatewayEndpointByOtherAccount), ctx, host, accountID)
 }
 
+// HasPendingPeerJob mocks base method.
+func (m *MockStore) HasPendingPeerJob(ctx context.Context, accountID, peerID string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasPendingPeerJob", ctx, accountID, peerID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// HasPendingPeerJob indicates an expected call of HasPendingPeerJob.
+func (mr *MockStoreMockRecorder) HasPendingPeerJob(ctx, accountID, peerID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasPendingPeerJob", reflect.TypeOf((*MockStore)(nil).HasPendingPeerJob), ctx, accountID, peerID)
+}
+
 // HeartbeatInstance mocks base method.
 func (m *MockStore) HeartbeatInstance(ctx context.Context, id string) (bool, error) {
 	m.ctrl.T.Helper()
@@ -3374,6 +3403,21 @@ func (m *MockStore) IsProxyAccessTokenValid(ctx context.Context, tokenID string)
 func (mr *MockStoreMockRecorder) IsProxyAccessTokenValid(ctx, tokenID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsProxyAccessTokenValid", reflect.TypeOf((*MockStore)(nil).IsProxyAccessTokenValid), ctx, tokenID)
+}
+
+// IsProxySessionCurrent mocks base method.
+func (m *MockStore) IsProxySessionCurrent(ctx context.Context, proxyID, sessionID string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsProxySessionCurrent", ctx, proxyID, sessionID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// IsProxySessionCurrent indicates an expected call of IsProxySessionCurrent.
+func (mr *MockStoreMockRecorder) IsProxySessionCurrent(ctx, proxyID, sessionID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsProxySessionCurrent", reflect.TypeOf((*MockStore)(nil).IsProxySessionCurrent), ctx, proxyID, sessionID)
 }
 
 // ListAgentNetworkConsumption mocks base method.

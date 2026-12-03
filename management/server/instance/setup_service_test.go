@@ -152,11 +152,14 @@ func TestSetupOwner_AccountProvisioningFails_RollsBackSideEffectAccountAndUser(t
 	accountStore.EXPECT().GetAccount(gomock.Any(), "acc-1").Return(account, nil)
 	accountStore.EXPECT().DeleteAccount(gomock.Any(), account).Return(nil)
 
+	requestCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	rolledBackFor := ""
 	rollbackCalls := 0
 	setupManager := NewSetupService(
 		&setupInstanceManagerMock{
-			rollbackSetupFn: func(_ context.Context, userID string) error {
+			rollbackSetupFn: func(ctx context.Context, userID string) error {
+				require.NoError(t, ctx.Err(), "compensation must survive a disconnected caller")
 				rollbackCalls++
 				rolledBackFor = userID
 				return nil
@@ -165,6 +168,7 @@ func TestSetupOwner_AccountProvisioningFails_RollsBackSideEffectAccountAndUser(t
 		&mock_server.MockAccountManager{
 			GetAccountIDFromUserAuthFunc: func(_ context.Context, userAuth auth.UserAuth) (string, string, error) {
 				assert.Equal(t, "owner-id", userAuth.UserId)
+				cancel()
 				return "", "", errors.New("metadata update failed")
 			},
 			GetStoreFunc: func() nbstore.Store {
@@ -173,7 +177,7 @@ func TestSetupOwner_AccountProvisioningFails_RollsBackSideEffectAccountAndUser(t
 		},
 	)
 
-	result, err := setupManager.SetupOwner(context.Background(), "admin@example.com", "securepassword123", "Admin", SetupOptions{
+	result, err := setupManager.SetupOwner(requestCtx, "admin@example.com", "securepassword123", "Admin", SetupOptions{
 		CreatePAT:       true,
 		PATExpireInDays: intPtr(30),
 	})
@@ -281,7 +285,11 @@ func TestSetupOwner_CreatePATFails_KeepsSharedAccount(t *testing.T) {
 			})
 
 			require.Error(t, err)
-			assert.Equal(t, 1, rollbackCalls, "setup user should still be rolled back")
+			if account.CreatedBy == "owner-id" {
+				assert.Zero(t, rollbackCalls, "shared account must retain its owner credential")
+			} else {
+				assert.Equal(t, 1, rollbackCalls, "unrelated account keeps its existing owner")
+			}
 		})
 	}
 }

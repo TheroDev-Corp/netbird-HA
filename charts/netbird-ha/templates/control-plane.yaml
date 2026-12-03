@@ -1,0 +1,187 @@
+{{- $name := include "netbird-ha.name" . }}
+{{- range $component := list "management" "signal" }}
+{{- $cfg := index $.Values $component }}
+{{- if lt (int $cfg.replicas) 2 }}{{ fail (printf "%s.replicas must be at least 2" $component) }}{{ end }}
+{{- $management := eq $component "management" }}
+{{- $port := ternary 8080 10000 $management }}
+{{- $workload := dict "root" $ "component" $component }}
+{{- $image := include "netbird-ha.image" (dict "root" $ "image" $cfg.image) }}
+---
+apiVersion: apps/v1
+kind: {{ ternary "StatefulSet" "Deployment" $management }}
+metadata:
+  name: {{ $name }}-{{ $component }}
+  labels:
+    {{- include "netbird-ha.labels" $ | nindent 4 }}
+spec:
+  replicas: {{ $cfg.replicas }}
+  minReadySeconds: 3
+  {{- if $management }}
+  serviceName: {{ $name }}-management-headless
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  {{- else }}
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "netbird-ha.selector" $workload | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "netbird-ha.selector" $workload | nindent 8 }}
+      {{- if $management }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") $ | sha256sum }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      dnsConfig:
+        options:
+          - {name: ndots, value: {{ $.Values.dnsNdots | quote }}}
+      terminationGracePeriodSeconds: {{ add 20 $cfg.drainSeconds }}
+      securityContext:
+        {{- include "netbird-ha.podSecurity" $ | nindent 8 }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{ toJson . }}
+      {{- end }}
+      {{- if $.Values.topologySpread }}
+      topologySpreadConstraints:
+        -
+          {{- include "netbird-ha.spread" $ | nindent 10 }}
+          labelSelector:
+            matchLabels:
+              {{- include "netbird-ha.selector" $workload | nindent 14 }}
+      {{- end }}
+      {{- if $management }}
+      initContainers:
+        - name: config
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $cfg.image.pullPolicy }}
+          command: [/bin/sh, /template/render.sh]
+          securityContext:
+            {{- include "netbird-ha.containerSecurity" $ | nindent 12 }}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          env:
+            {{- range $env, $key := dict "POSTGRES_DSN" "postgresDSN" "STORE_ENCRYPTION_KEY" "storeEncryptionKey" "SESSION_COOKIE_KEY" "sessionCookieKey" "RELAY_AUTH_SECRET" "relayAuthSecret" }}
+            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" $env "key" $key) | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - {name: template, mountPath: /template, readOnly: true}
+            - {name: config, mountPath: /config}
+      {{- end }}
+      containers:
+        - name: {{ $component }}
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $cfg.image.pullPolicy }}
+          {{- if $management }}
+          args: [--config, /etc/netbird/config.yaml]
+          {{- else }}
+          args: [run, --port, "10000", --log-file, console]
+          {{- end }}
+          securityContext:
+            {{- include "netbird-ha.containerSecurity" $ | nindent 12 }}
+          ports:
+            - {name: http, containerPort: {{ $port }}}
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 2
+            failureThreshold: {{ if and $management (not $.Values.management.disableGeolocation) }}360{{ else }}90{{ end }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 3
+            timeoutSeconds: 2
+          {{- if gt (int $cfg.drainSeconds) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", {{ $cfg.drainSeconds | quote }}]
+          {{- end }}
+          env:
+            {{- if $management }}
+            - {name: NB_MANAGEMENT_HA_ENABLED, value: "true"}
+            - {name: NB_DISABLE_GEOLOCATION, value: {{ $cfg.disableGeolocation | quote }}}
+            {{- with $cfg.geolocationSourceURL }}
+            - {name: NB_GEOLOCATION_SOURCE_URL, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $cfg.geolocationCAConfigMap }}
+            - {name: SSL_CERT_DIR, value: /etc/ssl/certs:/etc/netbird-geolocation-ca}
+            {{- end }}
+            - {name: NB_MCP_ENABLED, value: {{ $cfg.enableMCP | quote }}}
+            - {name: NB_SETUP_PAT_ENABLED, value: {{ $cfg.enableSetupPAT | quote }}}
+            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_MANAGEMENT_HA_WIREGUARD_KEY" "key" "managementWireGuardKey") | nindent 12 }}
+            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_CACHE_REDIS_ADDRESS" "key" "redisURL") | nindent 12 }}
+            {{- else }}
+            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_SIGNAL_REDIS_ADDRESS" "key" "redisURL") | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml $cfg.resources | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            {{- if $management }}
+            - {name: config, mountPath: /etc/netbird, readOnly: true}
+            - {name: data, mountPath: /var/lib/netbird}
+            {{- with $cfg.geolocationCAConfigMap }}
+            - {name: geolocation-ca, mountPath: /etc/netbird-geolocation-ca, readOnly: true}
+            {{- end }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if $management }}
+        - name: template
+          configMap:
+            name: {{ $name }}-management
+        - name: config
+          emptyDir: {medium: Memory}
+        - name: data
+          emptyDir: {}
+        {{- with $cfg.geolocationCAConfigMap }}
+        - name: geolocation-ca
+          configMap: {name: {{ . | quote }}}
+        {{- end }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-{{ $component }}
+  labels:
+    {{- include "netbird-ha.labels" $ | nindent 4 }}
+spec:
+  selector:
+    {{- include "netbird-ha.selector" $workload | nindent 4 }}
+  ports:
+    - {name: http, port: {{ $port }}, targetPort: http}
+{{- if $management }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-management-headless
+  labels:
+    {{- include "netbird-ha.labels" $ | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "netbird-ha.selector" $workload | nindent 4 }}
+  ports:
+    - {name: http, port: {{ $port }}, targetPort: http}
+{{- end }}
+{{- if $.Values.podDisruptionBudget }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}-{{ $component }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "netbird-ha.selector" $workload | nindent 6 }}
+{{- end }}
+{{- end }}

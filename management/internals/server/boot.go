@@ -352,7 +352,7 @@ func (s *BaseServer) ReverseProxyGRPCServer() *nbgrpc.ProxyServiceServer {
 			proxyService.SetServiceManager(s.ServiceManager())
 			proxyService.SetActivityManager(s.ProxyActivityManager())
 			proxyService.SetProxyController(s.ServiceProxyController())
-			proxyService.SetAgentNetworkSynthesizer(newAgentNetworkSynthesizer(s.Store()))
+			proxyService.SetAgentNetworkSynthesizer(&agentNetworkSynthesizerAdapter{store: s.Store(), completeCluster: os.Getenv("NB_MANAGEMENT_HA_ENABLED") == "true"})
 			proxyService.SetAgentNetworkLimitsService(s.AgentNetworkManager())
 		})
 		return proxyService
@@ -362,14 +362,14 @@ func (s *BaseServer) ReverseProxyGRPCServer() *nbgrpc.ProxyServiceServer {
 // agentNetworkSynthesizerAdapter implements nbgrpc.AgentNetworkSynthesizer by
 // delegating to the agentnetwork package's store-backed synthesiser.
 type agentNetworkSynthesizerAdapter struct {
-	store store.Store
-}
-
-func newAgentNetworkSynthesizer(s store.Store) *agentNetworkSynthesizerAdapter {
-	return &agentNetworkSynthesizerAdapter{store: s}
+	store           store.Store
+	completeCluster bool
 }
 
 func (a *agentNetworkSynthesizerAdapter) SynthesizeServicesForCluster(ctx context.Context, clusterAddr string) ([]*rpservice.Service, error) {
+	if a.completeCluster {
+		return agentnetwork.SynthesizeCompleteCluster(ctx, a.store, clusterAddr)
+	}
 	return agentnetwork.SynthesizeServicesForCluster(ctx, a.store, clusterAddr)
 }
 

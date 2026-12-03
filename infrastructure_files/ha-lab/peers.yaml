@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client-a
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: client-a}
+  template:
+    metadata:
+      labels: {app: client-a}
+    spec:
+      hostname: client-a
+      containers:
+        -
+          name: peer
+          image: netbirdio/netbird:0.84.1
+          securityContext:
+            capabilities:
+              add: [NET_ADMIN, SYS_ADMIN, SYS_RESOURCE]
+          env:
+            - {name: NB_MANAGEMENT_URL, value: "http://edge.netbird-ha-lab.svc.cluster.local:8080"}
+            -
+              name: NB_SETUP_KEY
+              valueFrom:
+                secretKeyRef: {name: lab-setup, key: setupKey}
+            - {name: NB_RELAY_TRANSPORT, value: ws}
+            - {name: NB_FORCE_RELAY, value: "false"}
+            - {name: NB_LAZY_CONN, value: "false"}
+          volumeMounts:
+            - {name: tun, mountPath: /dev/net/tun}
+        -
+          name: probe
+          image: netbird-ha-local:lab
+          imagePullPolicy: Never
+          command: [/usr/local/bin/dataplane, serve]
+      volumes:
+        -
+          name: tun
+          hostPath: {path: /dev/net/tun, type: CharDevice}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client-b
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: client-b}
+  template:
+    metadata:
+      labels: {app: client-b}
+    spec:
+      hostname: client-b
+      containers:
+        - name: peer
+          image: netbirdio/netbird:0.84.1
+          securityContext:
+            capabilities:
+              add: [NET_ADMIN, SYS_ADMIN, SYS_RESOURCE]
+          env:
+            - {name: NB_MANAGEMENT_URL, value: "http://edge.netbird-ha-lab.svc.cluster.local:8080"}
+            - name: NB_SETUP_KEY
+              valueFrom:
+                secretKeyRef: {name: lab-setup, key: setupKey}
+            - {name: NB_RELAY_TRANSPORT, value: ws}
+            - {name: NB_FORCE_RELAY, value: "false"}
+            - {name: NB_LAZY_CONN, value: "false"}
+          volumeMounts:
+            - {name: tun, mountPath: /dev/net/tun}
+        - name: probe
+          image: netbird-ha-local:lab
+          imagePullPolicy: Never
+          command: [/usr/local/bin/dataplane, serve]
+      volumes:
+        - name: tun
+          hostPath: {path: /dev/net/tun, type: CharDevice}

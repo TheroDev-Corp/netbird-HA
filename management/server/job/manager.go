@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -29,6 +30,7 @@ type Manager struct {
 	metrics      telemetry.AppMetrics
 	Store        store.Store
 	peersManager peers.Manager
+	delivery     atomic.Pointer[redisDelivery]
 }
 
 func NewJobManager(metrics telemetry.AppMetrics, store store.Store, peersManager peers.Manager) *Manager {

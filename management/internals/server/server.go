@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,13 +18,17 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c" //nolint:staticcheck
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
 
 	"github.com/netbirdio/netbird/encryption"
+	nmapcontroller "github.com/netbirdio/netbird/management/internals/controllers/network_map/controller"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
+	"github.com/netbirdio/netbird/management/server/cache"
 	"github.com/netbirdio/netbird/management/server/idp"
 	"github.com/netbirdio/netbird/management/server/metrics"
 	"github.com/netbirdio/netbird/management/server/store"
+	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/lifecycle"
 	"github.com/netbirdio/netbird/shared/profiling"
 	"github.com/netbirdio/netbird/util/wsproxy"
@@ -41,6 +46,9 @@ const (
 	ContainerKeyBaseServer = "baseServer"
 
 	applicationName = "management"
+
+	// ManagementHAWireGuardKeyEnv names the shared private transport key.
+	ManagementHAWireGuardKeyEnv = "NB_MANAGEMENT_HA_WIREGUARD_KEY"
 
 	// shutdownTimeout stays below the 10s that systemd (TimeoutStopSec) and Docker grant
 	// before killing the process.
@@ -89,10 +97,11 @@ type BaseServer struct {
 	// during boot (single-threaded), consumed by GRPCServer() and Stop().
 	grpcExtensions []GRPCExtension
 
-	listener    net.Listener
-	tlsConfig   *tls.Config
-	certManager *autocert.Manager
-	update      *version.Update
+	listener       net.Listener
+	tlsConfig      *tls.Config
+	haWireGuardKey wgtypes.Key
+	certManager    *autocert.Manager
+	update         *version.Update
 	// certListener serves Let's Encrypt challenges when mgmtPort is not 443.
 	certListener net.Listener
 
@@ -164,6 +173,15 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 	s.cancel = cancel
 	s.errCh = make(chan error, 4)
 
+	if os.Getenv("NB_MANAGEMENT_HA_ENABLED") == "true" {
+		key, err := wgtypes.ParseKey(os.Getenv(ManagementHAWireGuardKeyEnv))
+		if err != nil || key == (wgtypes.Key{}) {
+			cancel()
+			return fmt.Errorf("management HA requires a valid private WireGuard key in %s", ManagementHAWireGuardKeyEnv)
+		}
+		s.haWireGuardKey = key
+	}
+
 	if s.autoResolveDomains {
 		s.ResolveDomains(srvCtx)
 	}
@@ -183,6 +201,34 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 			s.releasePeerLiveness(ctx)
 		}
 	}()
+	if os.Getenv("NB_MANAGEMENT_HA_ENABLED") == "true" {
+		if s.Store().GetStoreEngine() != types.PostgresStoreEngine {
+			return fmt.Errorf("management HA requires PostgreSQL")
+		}
+		address := cache.GetAddrFromEnv()
+		if address == "" {
+			return fmt.Errorf("management HA requires NB_CACHE_REDIS_ADDRESS")
+		}
+		controller, ok := s.NetworkMapController().(*nmapcontroller.Controller)
+		if !ok {
+			return fmt.Errorf("management HA requires the Community network map controller")
+		}
+		stop, err := controller.StartRedisUpdates(srvCtx, address)
+		if err != nil {
+			return err
+		}
+		s.OnStop(stop)
+		stopProxy, err := s.ReverseProxyGRPCServer().StartMappingUpdates(srvCtx, address, s.Store().IsProxySessionCurrent)
+		if err != nil {
+			return err
+		}
+		s.OnStop(stopProxy)
+		stopJobs, err := s.JobManager().StartRedisDelivery(srvCtx, address)
+		if err != nil {
+			return err
+		}
+		s.OnStop(stopJobs)
+	}
 	s.EphemeralManager().LoadInitialPeers(srvCtx)
 
 	tlsEnabled, err := s.setupTLS(srvCtx)
@@ -432,7 +478,29 @@ func (s *BaseServer) SetHandlerFunc(handler http.Handler) {
 	log.Tracef("custom handler set successfully")
 }
 
-func (s *BaseServer) handlerFunc(_ context.Context, gRPCHandler *grpc.Server, httpHandler http.Handler, idpHandler http.Handler, meter metric.Meter) http.Handler {
+func (s *BaseServer) handlerFunc(ctx context.Context, gRPCHandler *grpc.Server, httpHandler http.Handler, idpHandler http.Handler, meter metric.Meter) http.Handler {
+	handler := s.applicationHandler(gRPCHandler, httpHandler, idpHandler, meter)
+	if os.Getenv("NB_MANAGEMENT_HA_ENABLED") != "true" {
+		return handler
+	}
+	controller := s.NetworkMapController().(*nmapcontroller.Controller)
+	database, databaseErr := s.DBConn().DB(nil).DB()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/readyz" {
+			handler.ServeHTTP(w, r)
+			return
+		}
+		probe, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if ctx.Err() != nil || databaseErr != nil || !controller.RedisReady(probe) || database.PingContext(probe) != nil {
+			http.Error(w, "Management is not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+func (s *BaseServer) applicationHandler(gRPCHandler *grpc.Server, httpHandler http.Handler, idpHandler http.Handler, meter metric.Meter) http.Handler {
 	// Check if a custom handler was set (for multiplexing additional services)
 	if customHandler, ok := s.GetContainer("customHandler"); ok {
 		if handler, ok := customHandler.(http.Handler); ok {

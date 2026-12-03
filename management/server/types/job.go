@@ -30,7 +30,8 @@ const (
 
 const (
 	// MaxJobReasonLength is the maximum length allowed for job failure reasons
-	MaxJobReasonLength = 4096
+	MaxJobReasonLength   = 4096
+	peerJobFailurePrefix = "Client error:"
 )
 
 type Job struct {
@@ -192,12 +193,13 @@ func (j *Job) ApplyResponse(resp *proto.JobResponse) error {
 		j.Status = JobStatusSucceeded
 	case proto.JobStatus_failed:
 		j.Status = JobStatusFailed
+		j.FailedReason = peerJobFailurePrefix + " no reason provided"
 		if len(resp.Reason) > 0 {
 			reason := string(resp.Reason)
 			if len(resp.Reason) > MaxJobReasonLength {
 				reason = string(resp.Reason[:MaxJobReasonLength]) + "... (truncated)"
 			}
-			j.FailedReason = fmt.Sprintf("Client error: '%s'", reason)
+			j.FailedReason = fmt.Sprintf("%s '%s'", peerJobFailurePrefix, reason)
 		}
 		return nil
 	default:
@@ -215,6 +217,11 @@ func (j *Job) ApplyResponse(resp *proto.JobResponse) error {
 		return fmt.Errorf("unsupported workload response type: %T", r)
 	}
 	return nil
+}
+
+// HasPeerResponse distinguishes a peer-reported result from server-side cancellation.
+func (j *Job) HasPeerResponse() bool {
+	return j.Status == JobStatusSucceeded || (j.Status == JobStatusFailed && strings.HasPrefix(j.FailedReason, peerJobFailurePrefix))
 }
 
 func (j *Job) ToStreamJobRequest() (*proto.JobRequest, error) {

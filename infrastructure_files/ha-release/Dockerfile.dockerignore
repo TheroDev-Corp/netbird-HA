@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12
+# Public trust roots embedded by the upstream Go packages.
+!util/embeddedroots/isrg-root-x1.pem
+!util/embeddedroots/isrg-root-x2.pem
+!client/internal/updater/reposign/certs/root-pub.pem
+!client/internal/updater/reposign/certsdev/root-pub.pem
