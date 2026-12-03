@@ -3,7 +3,6 @@ package geolocation
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,7 +45,8 @@ func TestSharedGeolocationCrashRecovery(t *testing.T) {
 		for _, name := range []string{"geo-build-in-progress", "geo-snapshot-active"} {
 			require.NoError(t, os.Mkdir(filepath.Join(workspace.dir, name), 0700))
 		}
-		fmt.Println("workspace ready")
+		_, err = os.Stdout.WriteString("workspace ready\n")
+		require.NoError(t, err)
 		_, _ = os.Stdin.Read(make([]byte, 1))
 		return
 	}
