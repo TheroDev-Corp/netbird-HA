@@ -3,5 +3,5 @@ name: netbird-ha
 description: NetBird Community HA with separate Management, Signal and Relay workloads
 type: application
 version: 0.1.0
-appVersion: "0.84.1-ha.1"
+appVersion: "0.84.1-ha"
 kubeVersion: ">=1.30.0-0"
