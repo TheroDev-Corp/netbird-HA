@@ -180,16 +180,25 @@ connections can outlive a control-plane reconnect. The one-node lab does not est
 
 ## Container release
 
-NetBird HA CI runs Go lint and control-plane tests on Linux. Pull requests
-build the three amd64 images for Helm and active-active acceptance on one
-kind control-plane node. Release tags also build and smoke-test arm64 images
-on a native GitHub runner.
+NetBird HA CI runs Go lint and control-plane tests on Linux. Full CI runs
+amd64 image builds and Helm acceptance in parallel with cutover and
+active-active acceptance on a separate kind cluster. Release tags also
+build and smoke-test arm64 images on a native GitHub runner.
 
-Push the exact Git tag from its stable release branch to publish. For
-`0.84.1-ha.2` the source must be in `release/0.84` and the chart's
-`appVersion` must match the tag. The suffix `.2` identifies an HA revision
-of upstream NetBird 0.84.1. The tag run runs lint and Linux tests before it
-publishes a multi-platform OCI index for each image.
+For each release, push the commit with the new chart `appVersion` to its
+stable release branch. Wait for the branch push CI to succeed, then tag
+that exact commit while the amd64 artifact is available. The artifact is
+retained for seven days. For example, `0.84.1-ha.2` names HA revision 2 of
+NetBird 0.84.1, so it requires `release/0.84` and a matching chart
+`appVersion`.
+
+The tag run reuses eligible validation and amd64 images from that exact
+release branch push, then publishes a multi-platform OCI index for each
+image after the native arm64 checks pass. Without an eligible branch run
+and artifact, the tag runs the full checks. If the artifact becomes
+unavailable or its integrity or metadata check fails during download and
+validation, the tag rebuilds and tests the amd64 candidates before
+publication.
 
 - `ghcr.io/therodev-corp/netbird-ha-management`
 - `ghcr.io/therodev-corp/netbird-ha-signal`
