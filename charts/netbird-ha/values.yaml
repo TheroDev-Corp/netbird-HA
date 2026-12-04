@@ -69,6 +69,7 @@ signal:
     digest: ""
     pullPolicy: IfNotPresent
   # Defaults to management.publicURL for a shared Traefik endpoint.
+  # Clients in 0.84.1 require an explicit port. Singleton fills in 443 or 80.
   publicURL: ""
   resources:
     requests: {cpu: 50m, memory: 64Mi}

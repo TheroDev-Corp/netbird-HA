@@ -41,6 +41,8 @@ secrets:
 management:
   publicURL: https://access.example.com
   trustedProxyCIDRs: [10.42.0.0/24]
+signal:
+  publicURL: https://access.example.com:443
 traefik:
   enabled: true
   tlsSecretName: netbird-public-tls
@@ -54,7 +56,10 @@ relay:
 
 With Traefik enabled, install its IngressRoute CRD in advance and provide DNS
 and TLS for the Management, Signal and Relay hostnames. Management and Signal
-can share an HTTPS origin. Traefik uses pod endpoints and h2c backends for
+can share an HTTPS origin. Clients in 0.84.1 need an explicit port on their
+Signal address. For the default HA profile, set `signal.publicURL` with that
+port, for example `https://access.example.com:443`. The singleton profile
+fills in the standard port when needed. Traefik uses pod endpoints and h2c backends for
 native gRPC, and routes the WebSocket fallback separately. The optional
 IngressRoute carries Management API and embedded Dex paths, leaving the
 dashboard root to the existing dashboard route.

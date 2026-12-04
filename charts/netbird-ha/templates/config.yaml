@@ -5,6 +5,10 @@
 {{- if not (regexMatch (printf "^https?://%s$" $authority) $url) -}}{{ fail "management.publicURL must be an HTTP(S) origin" }}{{- end -}}
 {{- if not (regexMatch (printf "^https?://%s$" $authority) $signal) -}}{{ fail "signal.publicURL must be an HTTP(S) origin" }}{{- end -}}
 {{- if .Values.singleton -}}
+{{- /* Clients in 0.84.1 dial the advertised Signal address as host:port. */ -}}
+{{- if not (regexMatch ":[0-9]+$" $signal) -}}
+{{- $signal = printf "%s:%d" $signal (ternary 443 80 (hasPrefix "https://" $signal)) -}}
+{{- end -}}
 {{- if ne (len .Values.relay.instances) 1 -}}{{ fail "Set exactly one relay.instances entry in singleton mode" }}{{- end -}}
 {{- else if lt (len .Values.relay.instances) 2 -}}
 {{- fail "Set at least two relay.instances with distinct public addresses" -}}
