@@ -1,13 +1,13 @@
 # NetBird Community HA
 
-The chart installs two Management replicas, two Signal replicas and one
+By default, the chart installs two Management replicas, two Signal replicas and one
 StatefulSet for the independently addressed Relay pods. Each Relay has its own
 Service. Management uses the Combined binary in Management-only mode. The remote Signal,
 Relay and STUN addresses disable the embedded instances.
 
 ## Configure an installation
 
-Provide an existing PostgreSQL database and Redis endpoint. Management uses
+Provide an existing PostgreSQL database. The default HA installation also requires an external Redis endpoint. Management uses
 the same PostgreSQL DSN for network state, activity, access logs and the
 embedded Dex store. Both control-plane workloads use the same Redis endpoint.
 Redis needs Lua, Pub/Sub and subscription introspection. Set `topologySpreadPolicy: DoNotSchedule` to require two eligible hosts
@@ -21,7 +21,8 @@ overridden with `secrets.keys`.
 | Default Secret key | Value |
 |---|---|
 | `postgres-dsn` | PostgreSQL DSN, including the deployment's TLS settings |
-| `redis-url` | Shared `redis://` or `rediss://` URL |
+| `redis-url` | Shared `redis://` or `rediss://` URL for external Redis |
+| `redis-password` | Random password for bundled Redis, at least 32 characters from `A-Z a-z 0-9 . _ ~ -` |
 | `store-encryption-key` | Existing database encryption key for in-place migration |
 | `session-cookie-key` | Existing embedded IdP session cookie encryption key when migrating |
 | `management-wireguard-key` | Dedicated private transport key generated with `wg genkey`, kept stable across HA rollouts |
@@ -82,11 +83,97 @@ with a cached key must fetch the current key again across the initial cutover.
 The earlier rehearsal covered Community 0.84.1. A deployment starting from
 0.83.2 needs its own migration rehearsal before switching production traffic.
 
-### Shared geolocation databases
+## Singleton installation
+
+Use `values-singleton.yaml` for one Management, one Signal, one Relay and one
+bundled Redis pod. Signal can start a temporary second pod during a rolling
+update. Management and Relay each restart in place. Plan for interruptions
+during restarts or node failures. PostgreSQL stays external.
+
+1. Provision PostgreSQL and a default StorageClass, or specify
+   `redis.persistence.storageClassName`. Redis uses a separate 8 GiB
+   ReadWriteOnce volume. Confirm the provisioner's backup and restore support.
+2. Provision the existing Secret through your normal Secret or SOPS workflow.
+   Generate a random Redis password with, for example, `openssl rand -hex 32`.
+   Management, Signal and Redis read the same Secret key. Keep the password in
+   the Secret provider.
+3. Set the following values in your installation file. Supply any ingress,
+   TLS, and LoadBalancer configuration required by your own endpoints.
+
+```yaml
+secrets:
+  existingSecret: netbird-secrets
+management:
+  publicURL: https://access.example.com
+relay:
+  instances:
+    - publicURL: rels://relay.example.com:443
+      stunURI: stun:stun.example.com:3478
+```
+
+```sh
+helm lint ./netbird-ha --strict \
+  -f ./netbird-ha/values-singleton.yaml -f deployment-values.yaml
+helm upgrade --install nb-ha ./netbird-ha -n netbird \
+  -f ./netbird-ha/values-singleton.yaml -f deployment-values.yaml \
+  --wait --timeout 20m
+```
+
+For the packaged chart, pass the `.tgz` to Helm and the same profile file to
+`-f`. The profile is included in the archive and can be extracted without
+installing it.
+
+Bundled Redis uses a ClusterIP Service and requires password authentication.
+Redis transport is plaintext within the cluster. Use the external Redis mode
+with a `rediss://` endpoint when encrypted Redis transport is required. Redis
+loads its append-only files from the PVC before its startup probe can pass.
+Management and Signal start after an authenticated Redis `PING` succeeds.
+
+Redis has a default 1 GiB memory request, a 3 GiB limit and a 1 GiB
+`redis.maxMemory` setting with a `noeviction` policy. Leave space for the
+two GeoIP generations, additional NetBird state, Redis overhead and the
+AOF rewrite. Set the volume size before installation. To expand an existing
+claim, follow the StorageClass expansion procedure for the PVC and coordinate
+any change to the StatefulSet claim template separately. Kubernetes retains
+the claim `data-<release>-redis-0` when the pod or StatefulSet is removed.
+Use storage snapshots or backups to protect against volume loss.
+
+### Upgrade and rollback
+
+For a chart-only upgrade of existing HA, pass your existing deployment values
+without the singleton profile. The chart continues reading `redis-url` from
+the existing Secret. To use one NetBird replica of each type with external
+Redis, apply the singleton profile and set `redis.enabled: false`.
+
+For an in-place switch from HA to bundled Redis, keep the same release name,
+namespace, database, keys, issuer, and first Relay address. Back up
+PostgreSQL and the previous Redis database. Retain the old Redis endpoint and
+`redis-url` for rollback, and add `redis-password` before the upgrade. Plan a
+maintenance window. The new Redis starts with its own data. NetBird rebuilds
+transient Redis state as connections re-establish and downloads GeoIP if its
+snapshot is absent. Existing sessions and tokens backed by Redis can be
+interrupted. Verify Management and Signal readiness and existing clients'
+ability to reconnect through the retained Relay before ending maintenance.
+
+To return to the previous topology and Redis endpoint, use
+`helm history nb-ha -n netbird` to identify the previous revision, then run
+`helm rollback nb-ha <revision> -n netbird --wait --timeout 20m`. Recheck
+the old endpoint, workload readiness and client reconnects. If a
+StatefulSet blocks on an unhealthy pod created by the failed rollout, confirm
+the rollback template is applied, then delete that pod so the controller can
+recreate it. The bundled Redis claim remains available to a future upgrade
+using the same release name and namespace.
+
+A password change requires a coordinated restart because all three workloads
+read the credential through environment variables. Update the Secret, restart
+Redis and wait for its readiness, then restart Management and Signal. Existing
+connections can be interrupted during the rotation.
+
+## Shared geolocation databases
 
 Geolocation is enabled by default. On a cold Redis cache, one Management pod
 downloads and validates the GeoLite City MMDB and its matching city catalogue.
-Both pods open local readers from that Redis snapshot. A replacement pod can
+Management pods open local readers from that Redis snapshot. A replacement pod can
 serve geolocation from a complete snapshot while the HTTPS source is offline.
 Existing installations that explicitly set `management.disableGeolocation: true`
 can enable it by setting the value to `false`.

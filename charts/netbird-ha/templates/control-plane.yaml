@@ -1,7 +1,11 @@
 {{- $name := include "netbird-ha.name" . }}
 {{- range $component := list "management" "signal" }}
 {{- $cfg := index $.Values $component }}
-{{- if lt (int $cfg.replicas) 2 }}{{ fail (printf "%s.replicas must be at least 2" $component) }}{{ end }}
+{{- if $.Values.singleton }}
+{{- if ne (int $cfg.replicas) 1 }}{{ fail (printf "%s.replicas must equal 1 in singleton mode" $component) }}{{ end }}
+{{- else if lt (int $cfg.replicas) 2 }}
+{{- fail (printf "%s.replicas must be at least 2" $component) }}
+{{- end }}
 {{- $management := eq $component "management" }}
 {{- $port := ternary 8080 10000 $management }}
 {{- $workload := dict "root" $ "component" $component }}
@@ -55,8 +59,28 @@ spec:
             matchLabels:
               {{- include "netbird-ha.selector" $workload | nindent 14 }}
       {{- end }}
-      {{- if $management }}
+      {{- if or $management $.Values.redis.enabled }}
       initContainers:
+        {{- if $.Values.redis.enabled }}
+        - name: wait-for-redis
+          image: {{ include "netbird-ha.image" (dict "root" $ "image" $.Values.redis.image) | quote }}
+          imagePullPolicy: {{ $.Values.redis.image.pullPolicy }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              {{- include "netbird-ha.redis.validatePassword" $ | nindent 14 }}
+              until [ "$(timeout 3 redis-cli --no-auth-warning -h {{ $name }}-redis ping 2>/dev/null)" = PONG ]; do
+                sleep 2
+              done
+          env:
+            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "REDISCLI_AUTH" "key" "redisPassword") | nindent 12 }}
+          securityContext:
+            {{- include "netbird-ha.containerSecurity" $ | nindent 12 }}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+        {{- end }}
+        {{- if $management }}
         - name: config
           image: {{ $image | quote }}
           imagePullPolicy: {{ $cfg.image.pullPolicy }}
@@ -73,6 +97,7 @@ spec:
           volumeMounts:
             - {name: template, mountPath: /template, readOnly: true}
             - {name: config, mountPath: /config}
+        {{- end }}
       {{- end }}
       containers:
         - name: {{ $component }}
@@ -114,9 +139,14 @@ spec:
             - {name: NB_MCP_ENABLED, value: {{ $cfg.enableMCP | quote }}}
             - {name: NB_SETUP_PAT_ENABLED, value: {{ $cfg.enableSetupPAT | quote }}}
             {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_MANAGEMENT_HA_WIREGUARD_KEY" "key" "managementWireGuardKey") | nindent 12 }}
-            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_CACHE_REDIS_ADDRESS" "key" "redisURL") | nindent 12 }}
+            {{- end }}
+            {{- $redisEnv := ternary "NB_CACHE_REDIS_ADDRESS" "NB_SIGNAL_REDIS_ADDRESS" $management }}
+            {{- if $.Values.redis.enabled }}
+            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NETBIRD_REDIS_PASSWORD" "key" "redisPassword") | nindent 12 }}
+            - name: {{ $redisEnv }}
+              value: "redis://:$(NETBIRD_REDIS_PASSWORD)@{{ $name }}-redis:6379/0"
             {{- else }}
-            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_SIGNAL_REDIS_ADDRESS" "key" "redisURL") | nindent 12 }}
+            {{- include "netbird-ha.secretEnv" (dict "root" $ "env" $redisEnv "key" "redisURL") | nindent 12 }}
             {{- end }}
           resources:
             {{- toYaml $cfg.resources | nindent 12 }}

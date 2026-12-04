@@ -4,7 +4,11 @@
 {{- $authority := `([A-Za-z0-9][A-Za-z0-9.-]*|\[[A-Fa-f0-9:]+\])(:[0-9]+)?` -}}
 {{- if not (regexMatch (printf "^https?://%s$" $authority) $url) -}}{{ fail "management.publicURL must be an HTTP(S) origin" }}{{- end -}}
 {{- if not (regexMatch (printf "^https?://%s$" $authority) $signal) -}}{{ fail "signal.publicURL must be an HTTP(S) origin" }}{{- end -}}
-{{- if lt (len .Values.relay.instances) 2 -}}{{ fail "Set at least two relay.instances with distinct public addresses" }}{{- end -}}
+{{- if .Values.singleton -}}
+{{- if ne (len .Values.relay.instances) 1 -}}{{ fail "Set exactly one relay.instances entry in singleton mode" }}{{- end -}}
+{{- else if lt (len .Values.relay.instances) 2 -}}
+{{- fail "Set at least two relay.instances with distinct public addresses" -}}
+{{- end -}}
 {{- $seen := dict -}}
 {{- $addresses := list -}}
 {{- range $instance := .Values.relay.instances -}}

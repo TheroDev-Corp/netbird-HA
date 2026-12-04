@@ -1,0 +1,97 @@
+{{- if .Values.redis.enabled }}
+{{- if not .Values.singleton }}{{ fail "Bundled Redis requires singleton mode" }}{{ end }}
+{{- $name := include "netbird-ha.name" . }}
+{{- $cfg := .Values.redis }}
+{{- $workload := dict "root" . "component" "redis" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-redis
+  labels:
+    {{- include "netbird-ha.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "netbird-ha.selector" $workload | nindent 4 }}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}-redis
+  labels:
+    {{- include "netbird-ha.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $name }}-redis
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "netbird-ha.selector" $workload | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "netbird-ha.selector" $workload | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "netbird-ha.podSecurity" . | nindent 8 }}
+        fsGroupChangePolicy: OnRootMismatch
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toJson . }}
+      {{- end }}
+      containers:
+        - name: redis
+          image: {{ include "netbird-ha.image" (dict "root" . "image" $cfg.image) | quote }}
+          imagePullPolicy: {{ $cfg.image.pullPolicy }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              {{- include "netbird-ha.redis.validatePassword" . | nindent 14 }}
+              umask 077
+              password_hash=$(printf '%s' "$REDISCLI_AUTH" | sha256sum)
+              printf 'user default reset on #%s ~* &* +@all -acl -config -module -debug -shutdown -flushall -flushdb\n' "${password_hash%% *}" > /run/redis/users.acl
+              exec redis-server --dir /data --aclfile /run/redis/users.acl \
+                --protected-mode yes --appendonly yes --appendfsync everysec \
+                --maxmemory "$REDIS_MAXMEMORY" --maxmemory-policy noeviction
+          securityContext:
+            {{- include "netbird-ha.containerSecurity" . | nindent 12 }}
+          env:
+            {{- include "netbird-ha.secretEnv" (dict "root" . "env" "REDISCLI_AUTH" "key" "redisPassword") | nindent 12 }}
+            - name: REDIS_MAXMEMORY
+              value: {{ $cfg.maxMemory | quote }}
+          ports:
+            - {name: redis, containerPort: 6379}
+          startupProbe:
+            exec:
+              command: [/bin/sh, -ec, '[ "$(redis-cli --no-auth-warning ping)" = PONG ]']
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 180
+          readinessProbe:
+            exec:
+              command: [/bin/sh, -ec, '[ "$(redis-cli --no-auth-warning ping)" = PONG ]']
+            periodSeconds: 3
+            timeoutSeconds: 2
+          resources:
+            {{- toYaml $cfg.resources | nindent 12 }}
+          volumeMounts:
+            - {name: redis-runtime, mountPath: /run/redis}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: redis-runtime
+          emptyDir: {medium: Memory}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if eq $cfg.persistence.storageClassName "-" }}
+        storageClassName: ""
+        {{- else if $cfg.persistence.storageClassName }}
+        storageClassName: {{ $cfg.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ required "Set redis.persistence.size" $cfg.persistence.size | quote }}
+{{- end }}

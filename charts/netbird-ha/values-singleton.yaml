@@ -1,0 +1,9 @@
+singleton: true
+management:
+  replicas: 1
+signal:
+  replicas: 1
+redis:
+  enabled: true
+podDisruptionBudget: false
+topologySpread: false
