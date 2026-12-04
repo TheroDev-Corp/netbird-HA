@@ -1,7 +1,7 @@
-{{- if .Values.redis.enabled }}
+{{- $cfg := .Values.redis | default dict }}
+{{- if $cfg.enabled }}
 {{- if not .Values.singleton }}{{ fail "Bundled Redis requires singleton mode" }}{{ end }}
 {{- $name := include "netbird-ha.name" . }}
-{{- $cfg := .Values.redis }}
 {{- $workload := dict "root" . "component" "redis" }}
 apiVersion: v1
 kind: Service

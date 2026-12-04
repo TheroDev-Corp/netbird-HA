@@ -147,8 +147,13 @@ Use storage snapshots or backups to protect against volume loss.
 
 For a chart-only upgrade of existing HA, pass your existing deployment values
 without the singleton profile. The chart continues reading `redis-url` from
-the existing Secret. To use one NetBird replica of each type with external
-Redis, apply the singleton profile and set `redis.enabled: false`.
+the existing Secret. You can also keep the existing HA configuration with
+`--reuse-values`. When opting into the singleton profile from chart 0.1.1,
+pass your deployment values explicitly or use `--reset-then-reuse-values` to
+load the new chart defaults before applying the profile.
+
+To use one NetBird replica of each type with external Redis, apply the
+singleton profile and set `redis.enabled: false`.
 
 For an in-place switch from HA to bundled Redis, keep the same release name,
 namespace, database, keys, issuer, and first Relay address. Back up

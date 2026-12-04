@@ -1,4 +1,5 @@
 {{- $name := include "netbird-ha.name" . }}
+{{- $redis := .Values.redis | default dict }}
 {{- range $component := list "management" "signal" }}
 {{- $cfg := index $.Values $component }}
 {{- if $.Values.singleton }}
@@ -59,12 +60,12 @@ spec:
             matchLabels:
               {{- include "netbird-ha.selector" $workload | nindent 14 }}
       {{- end }}
-      {{- if or $management $.Values.redis.enabled }}
+      {{- if or $management $redis.enabled }}
       initContainers:
-        {{- if $.Values.redis.enabled }}
+        {{- if $redis.enabled }}
         - name: wait-for-redis
-          image: {{ include "netbird-ha.image" (dict "root" $ "image" $.Values.redis.image) | quote }}
-          imagePullPolicy: {{ $.Values.redis.image.pullPolicy }}
+          image: {{ include "netbird-ha.image" (dict "root" $ "image" $redis.image) | quote }}
+          imagePullPolicy: {{ $redis.image.pullPolicy }}
           command: [/bin/sh, -ec]
           args:
             - |
@@ -141,7 +142,7 @@ spec:
             {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NB_MANAGEMENT_HA_WIREGUARD_KEY" "key" "managementWireGuardKey") | nindent 12 }}
             {{- end }}
             {{- $redisEnv := ternary "NB_CACHE_REDIS_ADDRESS" "NB_SIGNAL_REDIS_ADDRESS" $management }}
-            {{- if $.Values.redis.enabled }}
+            {{- if $redis.enabled }}
             {{- include "netbird-ha.secretEnv" (dict "root" $ "env" "NETBIRD_REDIS_PASSWORD" "key" "redisPassword") | nindent 12 }}
             - name: {{ $redisEnv }}
               value: "redis://:$(NETBIRD_REDIS_PASSWORD)@{{ $name }}-redis:6379/0"
