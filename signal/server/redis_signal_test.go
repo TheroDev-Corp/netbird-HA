@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc/codes"
@@ -61,7 +60,7 @@ func TestRedisSignalAcrossInstances(t *testing.T) {
 
 	cfg := PeerAuthConfig{Keys: signalAuthTestKeys(t)}
 	a, b := start(cfg), start(cfg)
-	sender := uuid.NewString()
+	sender := testPeerKey(t)
 	target := newSignalPeer(t, signalTestMgmtKey("management"))
 	targetAuth := target.metadata(t, "signal.example.com", time.Now())
 	connectRedisTestPeer(t, a, sender, nil)
@@ -127,7 +126,7 @@ func TestStockSignalUsesLocalStreams(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(b.Stop)
 
-	from, remote, local := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	from, remote, local := testPeerKey(t), testPeerKey(t), testPeerKey(t)
 	connectRedisTestPeer(t, a, from, nil)
 	_, localInbox := connectRedisTestPeer(t, a, local, nil)
 	_, remoteInbox := connectRedisTestPeer(t, b, remote, nil)

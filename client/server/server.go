@@ -354,6 +354,7 @@ func (s *Server) Start() error {
 
 	s.statusRecorder.UpdateManagementAddress(config.ManagementURL.String())
 	s.statusRecorder.UpdateRosenpass(config.RosenpassEnabled, config.RosenpassPermissive)
+	s.statusRecorder.UpdateMLKEM(config.MLKEMInEffect())
 	s.localMetrics.Reconcile(config.LocalMetricsEnabled, config.LocalMetricsAddress)
 
 	if s.sessionWatcher == nil {
@@ -660,6 +661,8 @@ func (s *Server) setConfigInputFromRequest(msg *proto.SetConfigRequest, resolved
 
 	config.RosenpassEnabled = msg.RosenpassEnabled
 	config.RosenpassPermissive = msg.RosenpassPermissive
+	config.MLKEMEnabled = msg.PqMlkemEnabled
+	config.MLKEMStrict = msg.PqMlkemStrict
 	config.LocalMetricsEnabled = msg.EnableLocalMetrics
 	config.LocalMetricsAddress = msg.LocalMetricsAddress
 	config.DisableAutoConnect = msg.DisableAutoConnect
@@ -1264,6 +1267,7 @@ func (s *Server) Up(callerCtx context.Context, msg *proto.UpRequest) (*proto.UpR
 
 	s.statusRecorder.UpdateManagementAddress(s.config.ManagementURL.String())
 	s.statusRecorder.UpdateRosenpass(s.config.RosenpassEnabled, s.config.RosenpassPermissive)
+	s.statusRecorder.UpdateMLKEM(s.config.MLKEMInEffect())
 	s.localMetrics.Reconcile(s.config.LocalMetricsEnabled, s.config.LocalMetricsAddress)
 
 	s.clientRunning = true
@@ -1949,9 +1953,14 @@ func (s *Server) buildStatusResponse(ctx context.Context, msg *proto.StatusReque
 	if deadline := s.statusRecorder.GetSessionExpiresAt(); !deadline.IsZero() {
 		statusResponse.SessionExpiresAt = timestamppb.New(deadline)
 	}
+	if status == internal.StatusConnected && msg.GetFullPeerStatus {
+		statusResponse.ClientRoutesDisabled, statusResponse.RunningConfig = s.runningEngineConfig()
+	}
 
 	s.statusRecorder.UpdateManagementAddress(s.config.ManagementURL.String())
 	s.statusRecorder.UpdateRosenpass(s.config.RosenpassEnabled, s.config.RosenpassPermissive)
+	// The ML-KEM mode is not refreshed here: the running engine sets it with the
+	// Management floor applied, which the local setting alone would hide.
 
 	if msg.GetFullPeerStatus {
 		s.runProbes(ctx, msg.ShouldRunProbes)
@@ -1965,6 +1974,26 @@ func (s *Server) buildStatusResponse(ctx context.Context, msg *proto.StatusReque
 	}
 
 	return &statusResponse, nil
+}
+
+func (s *Server) runningEngineConfig() (*bool, *proto.RunningConfig) {
+	s.mutex.Lock()
+	connectClient := s.connectClient
+	s.mutex.Unlock()
+
+	if connectClient == nil {
+		return nil, nil
+	}
+	engine := connectClient.Engine()
+	if engine == nil {
+		return nil, nil
+	}
+	disabled := engine.ClientRoutesDisabled()
+	var running *proto.RunningConfig
+	if cfg := engine.ProfileConfig(); cfg != nil {
+		running = runningConfigFromProfile(cfg)
+	}
+	return &disabled, running
 }
 
 // getSSHServerState retrieves the current SSH server state including enabled status and active sessions
@@ -2536,7 +2565,15 @@ func (s *Server) GetConfig(ctx context.Context, req *proto.GetConfigRequest) (*p
 	// profilemanager.GetConfig itself returns a Config without the
 	// overlay (Loader lives outside profilemanager).
 	cfg.ApplyMDMPolicy(s.mdmLoader.Load())
-	managementURL := cfg.ManagementURL
+
+	return configResponseFromProfile(cfg), nil
+}
+
+func configResponseFromProfile(cfg *profilemanager.Config) *proto.GetConfigResponse {
+	var managementURL string
+	if cfg.ManagementURL != nil {
+		managementURL = cfg.ManagementURL.String()
+	}
 
 	var preSharedKey = cfg.PreSharedKey
 	if preSharedKey != "" {
@@ -2590,13 +2627,13 @@ func (s *Server) GetConfig(ctx context.Context, req *proto.GetConfigRequest) (*p
 	}
 
 	return &proto.GetConfigResponse{
-		ManagementUrl:                 managementURL.String(),
+		ManagementUrl:                 managementURL,
 		PreSharedKey:                  preSharedKey,
 		InterfaceName:                 cfg.WgIface,
 		WireguardPort:                 int64(cfg.WgPort),
 		Mtu:                           int64(cfg.MTU),
 		DisableAutoConnect:            cfg.DisableAutoConnect,
-		ServerSSHAllowed:              *cfg.ServerSSHAllowed,
+		ServerSSHAllowed:              util.ReturnBoolWithDefaultTrue(cfg.ServerSSHAllowed),
 		RemoteJobsAllowed:             util.ReturnBoolWithDefaultFalse(cfg.RemoteJobsAllowed),
 		ServerVNCAllowed:              cfg.ServerVNCAllowed != nil && *cfg.ServerVNCAllowed,
 		DisableVNCApproval:            cfg.DisableVNCApproval != nil && *cfg.DisableVNCApproval,
@@ -2617,8 +2654,36 @@ func (s *Server) GetConfig(ctx context.Context, req *proto.GetConfigRequest) (*p
 		DisableSSHAuth:                disableSSHAuth,
 		SshJWTCacheTTL:                sshJWTCacheTTL,
 		ForceRelay:                    cfg.ForceRelay,
+		PqMlkemEnabled:                cfg.MLKEMEnabled,
+		PqMlkemStrict:                 cfg.MLKEMStrict,
 		MDMManagedFields:              cfg.Policy().ManagedKeys(),
-	}, nil
+	}
+}
+
+func runningConfigFromProfile(cfg *profilemanager.Config) *proto.RunningConfig {
+	c := configResponseFromProfile(cfg)
+	return &proto.RunningConfig{
+		InterfaceName:                 c.GetInterfaceName(),
+		WireguardPort:                 c.GetWireguardPort(),
+		Mtu:                           c.GetMtu(),
+		NetworkMonitor:                c.GetNetworkMonitor(),
+		DisableDns:                    c.GetDisableDns(),
+		DisableClientRoutes:           c.GetDisableClientRoutes(),
+		DisableServerRoutes:           c.GetDisableServerRoutes(),
+		DisableIpv6:                   c.GetDisableIpv6(),
+		BlockInbound:                  c.GetBlockInbound(),
+		BlockLanAccess:                c.GetBlockLanAccess(),
+		RosenpassEnabled:              c.GetRosenpassEnabled(),
+		RosenpassPermissive:           c.GetRosenpassPermissive(),
+		ServerSSHAllowed:              c.GetServerSSHAllowed(),
+		EnableSSHRoot:                 c.GetEnableSSHRoot(),
+		EnableSSHSFTP:                 c.GetEnableSSHSFTP(),
+		EnableSSHLocalPortForwarding:  c.GetEnableSSHLocalPortForwarding(),
+		EnableSSHRemotePortForwarding: c.GetEnableSSHRemotePortForwarding(),
+		DisableSSHAuth:                c.GetDisableSSHAuth(),
+		ServerVNCAllowed:              c.GetServerVNCAllowed(),
+		DisableVNCApproval:            c.GetDisableVNCApproval(),
+	}
 }
 
 // AddProfile adds a new profile to the daemon.

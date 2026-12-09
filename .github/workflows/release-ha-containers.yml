@@ -152,9 +152,11 @@ jobs:
           cache-dependency-path: go.sum
       - name: Test Management HA packages
         if: matrix.store != ''
+        env:
+          NB_TEST_REDIS_ADDRESS: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}
         run: |
           set -o pipefail
-          go test -json -tags=devcert -exec 'sudo --preserve-env=CI,NETBIRD_STORE_ENGINE' -timeout 12m \
+          go test -json -tags=devcert -exec 'sudo --preserve-env=CI,NETBIRD_STORE_ENGINE,NB_TEST_REDIS_ADDRESS' -timeout 12m \
             ./management/internals/controllers/network_map/... \
             ./management/internals/server/... \
             ./management/internals/shared/grpc/... \

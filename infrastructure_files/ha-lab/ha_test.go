@@ -359,8 +359,8 @@ func TestSignalAcrossPods(t *testing.T) {
 	a := signal.NewSignalExchangeClient(conn(t, config(t, "NB_HA_SIGNAL_A")))
 	b := signal.NewSignalExchangeClient(conn(t, config(t, "NB_HA_SIGNAL_B")))
 	edge := signal.NewSignalExchangeClient(conn(t, config(t, "NB_HA_SIGNAL_EDGE")))
-	sender := uuid.NewString()
-	target := uuid.NewString()
+	sender := newPeerKey(t).PublicKey().String()
+	target := newPeerKey(t).PublicKey().String()
 	register := func(client signal.SignalExchangeClient, key string) (signal.SignalExchange_ConnectStreamClient, context.CancelFunc) {
 		t.Helper()
 		streamCtx, cancel := context.WithCancel(metadata.AppendToOutgoingContext(ctx, signal.HeaderId, key))

@@ -1,0 +1,22 @@
+singleton: true
+management:
+  replicas: 1
+  resources:
+    requests: {memory: 128Mi}
+    limits: {memory: 512Mi}
+signal:
+  replicas: 1
+  resources:
+    requests: {memory: 32Mi}
+    limits: {memory: 128Mi}
+relay:
+  resources:
+    requests: {memory: 32Mi}
+    limits: {memory: 256Mi}
+redis:
+  enabled: true
+  resources:
+    requests: {memory: 192Mi}
+    limits: {memory: 2560Mi}
+podDisruptionBudget: false
+topologySpread: false
