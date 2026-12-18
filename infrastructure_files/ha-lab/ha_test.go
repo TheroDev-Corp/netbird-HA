@@ -72,7 +72,7 @@ func enroll(ctx context.Context, c mgmt.ManagementServiceClient, privateKey wgty
 func enrollWithServerKey(ctx context.Context, c mgmt.ManagementServiceClient, pub, privateKey wgtypes.Key, hostname, setupKey string) error {
 	body, err := encryption.EncryptMessage(pub, privateKey, &mgmt.LoginRequest{
 		SetupKey: setupKey,
-		Meta:     &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.84.1"},
+		Meta:     &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.85.2"},
 	})
 	if err != nil {
 		return err
@@ -213,7 +213,12 @@ func TestManagementInPlace(t *testing.T) {
 func testPolicyFanout(t *testing.T, ctx context.Context, a, b mgmt.ManagementServiceClient, apiClient *rest.Client, setupKey string) {
 	t.Helper()
 	watcher, target := newPeerKey(t), newPeerKey(t)
-	require.NoError(t, enroll(ctx, a, watcher, "ha-active-watcher", setupKey))
+	ephemeral := true
+	watcherKey, err := apiClient.SetupKeys.Create(ctx, api.PostApiSetupKeysJSONRequestBody{
+		Name: "ha-kind-ephemeral", Type: "one-off", ExpiresIn: 3600, AutoGroups: []string{}, Ephemeral: &ephemeral,
+	})
+	require.NoError(t, err)
+	require.NoError(t, enroll(ctx, a, watcher, "ha-active-watcher", watcherKey.Key))
 	require.NoError(t, enroll(ctx, b, target, "ha-active-target", setupKey))
 
 	open := func(streamCtx context.Context, c mgmt.ManagementServiceClient, privateKey wgtypes.Key, hostname string) (wgtypes.Key, mgmt.ManagementService_SyncClient) {
@@ -221,7 +226,7 @@ func testPolicyFanout(t *testing.T, ctx context.Context, a, b mgmt.ManagementSer
 		serverKey, err := publicKey(streamCtx, c)
 		require.NoError(t, err)
 		req, err := encryption.EncryptMessage(serverKey, privateKey, &mgmt.SyncRequest{
-			Meta: &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.84.1"},
+			Meta: &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.85.2"},
 		})
 		require.NoError(t, err)
 		stream, err := c.Sync(streamCtx, &mgmt.EncryptedMessage{WgPubKey: privateKey.PublicKey().String(), Body: req})
@@ -333,6 +338,7 @@ func testPolicyFanout(t *testing.T, ctx context.Context, a, b mgmt.ManagementSer
 	require.NoError(t, err)
 	for _, peer := range peers {
 		if peer.Hostname == "ha-active-watcher" {
+			require.True(t, peer.Ephemeral, "watcher must exercise ephemeral peer handoff")
 			require.True(t, peer.Connected, "closing the old Management stream must not mark the peer offline")
 			return
 		}

@@ -85,7 +85,9 @@ before moving any traffic. Bring the HA workloads to readiness before routing
 traffic to them, and preserve the old deployment and database snapshot for
 rollback. Stock Management generates a new transport key on startup. A client
 with a cached key must fetch the current key again across the initial cutover.
-The earlier rehearsal covered Community 0.84.1. A deployment starting from
+The kind lab verified migration from Community 0.85.2 to HA and rollback
+on the same PostgreSQL database with 0.85.2 and 0.84.1 clients. An earlier
+rehearsal covered Community 0.84.1. A deployment starting from
 0.83.2 needs its own migration rehearsal before switching production traffic.
 
 ## Singleton installation
@@ -302,9 +304,9 @@ build and smoke-test arm64 images on a native GitHub runner.
 For each release, push the commit with the new chart `appVersion` to its
 stable release branch. Wait for the branch push CI to succeed, then tag
 that exact commit while the amd64 artifact is available. The artifact is
-retained for seven days. The `0.85.0-ha` tag requires `release/0.85` and a
-matching chart `appVersion`. Additional HA revisions of upstream 0.85.0
-append a revision suffix, for example `0.85.0-ha.2`.
+retained for seven days. The `0.85.2-ha` tag requires `release/0.85` and a
+matching chart `appVersion`. Additional HA revisions of upstream 0.85.2
+append a revision suffix, for example `0.85.2-ha.2`.
 
 The tag run reuses eligible validation and amd64 images from that exact
 release branch push, then publishes a multi-platform OCI index for each

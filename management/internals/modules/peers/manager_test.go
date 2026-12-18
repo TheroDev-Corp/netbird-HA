@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/controllers/peerliveness"
@@ -229,6 +230,42 @@ func TestManager_DeletePeers_IncrementsNetworkSerial(t *testing.T) {
 	accountManager.EXPECT().UpdateAccountPeers(gomock.Any(), "test-account", gomock.Any())
 
 	assert.NoError(t, m.DeletePeers(ctx, "test-account", []string{"peer-1", "peer-2"}, "test-user", false))
+}
+
+func TestManager_DeletePeers_EphemeralCleanupRechecksSharedStatus(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	db, tx := store.NewMockStore(ctrl), store.NewMockStore(ctrl)
+	accounts := account.NewMockManager(ctrl)
+	maps := network_map.NewMockController(ctrl)
+	liveness := peerliveness.NewMockController(ctrl)
+	m := NewManager(db, permissions.NewMockManager(ctrl), liveness).(*managerImpl)
+	m.accountManager = accounts
+	m.networkMapController = maps
+
+	ctx := t.Context()
+	db.EXPECT().GetAccountSettings(ctx, store.LockingStrengthNone, "account").Return(&types.Settings{}, nil)
+	maps.EXPECT().GetDNSDomain(gomock.Any()).Return("netbird.selfhosted")
+	db.EXPECT().ExecuteInTransaction(ctx, gomock.Any()).Times(3).
+		DoAndReturn(func(_ context.Context, fn func(store.Store) error) error { return fn(tx) })
+
+	// Replica A queued all three peers. Replica B has since accepted two of them.
+	for id, status := range map[string]*peer.PeerStatus{
+		"connected": {Connected: true},
+		"recent":    {LastSeen: time.Now()},
+		"expired":   {},
+	} {
+		tx.EXPECT().GetPeerByID(ctx, store.LockingStrengthNone, "account", id).
+			Return(&peer.Peer{ID: id, Ephemeral: true, Status: status}, nil)
+	}
+	tx.EXPECT().RemovePeerFromAllGroups(ctx, "expired").Return(nil)
+	tx.EXPECT().GetPolicyRulesByResourceID(ctx, store.LockingStrengthNone, "account", "expired").Return(nil, nil)
+	tx.EXPECT().DeletePeer(ctx, "account", "expired").Return(nil)
+	tx.EXPECT().IncrementNetworkSerial(ctx, "account").Return(nil)
+	liveness.EXPECT().ForgetPeer("expired")
+	accounts.EXPECT().StoreEvent(ctx, "system", "expired", "account", gomock.Any(), gomock.Any())
+	accounts.EXPECT().UpdateAccountPeers(ctx, "account", gomock.Any())
+
+	assert.NoError(t, m.DeletePeers(ctx, "account", []string{"connected", "recent", "expired"}, "system", true))
 }
 
 func TestManager_DeletePeers_ForgetsPeersAfterCommit(t *testing.T) {
