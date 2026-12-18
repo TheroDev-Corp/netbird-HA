@@ -14,7 +14,7 @@ spec:
       containers:
         -
           name: peer
-          image: netbirdio/netbird:0.84.1
+          image: netbirdio/netbird:0.85.2
           securityContext:
             capabilities:
               add: [NET_ADMIN, SYS_ADMIN, SYS_RESOURCE]

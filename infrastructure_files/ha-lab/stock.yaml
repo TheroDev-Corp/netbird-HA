@@ -12,7 +12,7 @@ spec:
     spec:
       containers:
         - name: management
-          image: ghcr.io/netbirdio/netbird-server:0.84.1
+          image: ghcr.io/netbirdio/netbird-server:0.85.2
           args: [--config, /etc/netbird/config.yaml]
           env:
             - {name: NB_SETUP_PAT_ENABLED, value: "true"}

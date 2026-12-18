@@ -16,15 +16,17 @@ sh infrastructure_files/ha-lab/verify-kind.sh
 ```
 
 Use a fresh lab namespace for a full rehearsal. The rehearsal registers peers
-on Community 0.84.1, starts two HA Management replicas on the same PostgreSQL
+on Community 0.85.2, starts two HA Management replicas on the same PostgreSQL
 database, then returns to Community. It checks Signal across different pods,
 ACL changes and connected-peer deletion across Management pods, and automatic
-fencing of superseded streams. It also checks OAuth with PKCE and cross-replica
-Bearer token use, and concurrent use of a one-off setup key. A fresh peer gets
+fencing of a superseded ephemeral peer stream across replicas.
+It also checks OAuth with PKCE, cross-replica Bearer token use and
+concurrent use of a one-off setup key. A fresh peer gets
 a tunnel with one Management and one Signal replica available. Established TCP
 streams are checked during rollouts over both the direct and relayed paths.
-The lab records peer IDs and IPs before switching Management, then checks them
-again after rollout and rollback.
+Client A and the fresh peer run 0.85.2. Client B stays on 0.84.1 to check
+mixed-version connectivity. The lab records peer IDs and IPs before switching
+Management, then checks them again after rollout and rollback.
 
 The Redis test runs two in-process stores for MCP grant consumption and Proxy
 one-time token consumption against the same lab Redis. The Management fan-out
