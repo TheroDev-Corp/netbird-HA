@@ -73,3 +73,17 @@ minDomains: 2
 nodeTaintsPolicy: Honor
 {{- end }}
 {{- end -}}
+
+{{- define "netbird-ha.redis.validatePassword" -}}
+export LC_ALL=C
+case "$REDISCLI_AUTH" in
+  *[!A-Za-z0-9._~-]*)
+    echo "Redis password must contain only URL-unreserved characters" >&2
+    exit 1
+    ;;
+esac
+if [ "${#REDISCLI_AUTH}" -lt 32 ]; then
+  echo "Redis password must be at least 32 characters long" >&2
+  exit 1
+fi
+{{- end -}}

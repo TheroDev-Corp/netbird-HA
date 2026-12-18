@@ -10,10 +10,31 @@ secrets:
   keys:
     postgresDSN: postgres-dsn
     redisURL: redis-url
+    redisPassword: redis-password
     storeEncryptionKey: store-encryption-key
     sessionCookieKey: session-cookie-key
     managementWireGuardKey: management-wireguard-key
     relayAuthSecret: relay-auth-secret
+
+# The singleton profile permits exactly one replica of each NetBird service.
+singleton: false
+
+redis:
+  # Bundled Redis is only supported in the singleton profile.
+  enabled: false
+  image:
+    repository: docker.io/library/redis
+    tag: 7.4-alpine
+    digest: ""
+    pullPolicy: IfNotPresent
+  maxMemory: 1gb
+  persistence:
+    size: 8Gi
+    # Empty uses the default StorageClass. "-" selects a classless volume.
+    storageClassName: ""
+  resources:
+    requests: {cpu: 100m, memory: 1Gi}
+    limits: {memory: 3Gi}
 
 management:
   replicas: 2
@@ -48,6 +69,7 @@ signal:
     digest: ""
     pullPolicy: IfNotPresent
   # Defaults to management.publicURL for a shared Traefik endpoint.
+  # Clients in 0.84.1 require an explicit port. Singleton fills in 443 or 80.
   publicURL: ""
   resources:
     requests: {cpu: 50m, memory: 64Mi}
