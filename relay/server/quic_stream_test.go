@@ -55,6 +55,13 @@ func TestServer_ControlStreamOverQUIC(t *testing.T) {
 	require.NoError(t, legacy.SendDatagram(legacyAuth))
 	assert.Equal(t, wantResp, receiveDatagram(t, ctx, legacy), "an old client must get its auth response as a datagram")
 
+	// The auth reply precedes registration. Forward a datagram from the legacy peer
+	// so its online notification finishes before the subscription takes a snapshot.
+	toModern, err := messages.MarshalTransportMsg(messages.CurrentProtocolVersion, modernID, []byte("from legacy"))
+	require.NoError(t, err)
+	require.NoError(t, legacy.SendDatagram(toModern))
+	assertTransportFrame(t, receiveDatagram(t, ctx, modern), messages.CurrentProtocolVersion, legacyID, "from legacy")
+
 	// The relay drops a message type it does not know and keeps the connection,
 	// so the subscription after it is still answered.
 	writeStreamFrame(t, stream, []byte{byte(messages.CurrentProtocolVersion), 200})
@@ -70,11 +77,6 @@ func TestServer_ControlStreamOverQUIC(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, modern.SendDatagram(toLegacy))
 	assertTransportFrame(t, receiveDatagram(t, ctx, legacy), messages.CurrentProtocolVersion, modernID, "from modern")
-
-	toModern, err := messages.MarshalTransportMsg(messages.CurrentProtocolVersion, modernID, []byte("from legacy"))
-	require.NoError(t, err)
-	require.NoError(t, legacy.SendDatagram(toModern))
-	assertTransportFrame(t, receiveDatagram(t, ctx, modern), messages.CurrentProtocolVersion, legacyID, "from legacy")
 
 	require.NoError(t, legacy.CloseWithError(0, ""))
 	offlineFrame := readStreamFrame(t, stream)

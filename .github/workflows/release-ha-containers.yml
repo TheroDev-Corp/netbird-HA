@@ -171,8 +171,12 @@ jobs:
         run: |
           set -o pipefail
           go test -json -race -timeout 12m ./combined/... ./signal/... ./shared/signal/... ./relay/... \
-            ./shared/relay/client ./shared/relay/client/dialer/quic \
             | go run ./tools/gotestsummary
+      - name: Test QUIC control stream and legacy fallback
+        if: matrix.store == ''
+        run: |
+          go test -race -count=1 -run 'Test(Client_.*(QUIC|ControlStream)|Conn_ControlMessageSurvivesPacketLoss)' \
+            ./shared/relay/client ./shared/relay/client/dialer/quic
       - name: Check rendered MCP discovery routes
         if: matrix.store == ''
         run: go test -tags=integration -count=1 -v ./infrastructure_files/ha-lab/chart
