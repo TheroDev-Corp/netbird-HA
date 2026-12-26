@@ -114,10 +114,11 @@ func TestManagementInPlace(t *testing.T) {
 	a := mgmt.NewManagementServiceClient(conn(t, config(t, "NB_HA_MANAGEMENT_A")))
 	stable := config(t, "NB_HA_HTTP")
 	edge := mgmt.NewManagementServiceClient(conn(t, config(t, "NB_HA_EDGE")))
+	instance := rest.NewWithOptions(rest.WithManagementURL(stable)).Instance
 	if stage == "seed" || stage == "rollback" {
 		stockKey, err := publicKey(ctx, a)
 		require.NoError(t, err, "direct stock Management gRPC during %s", stage)
-		// The Deployment can be ready before Traefik applies the EndpointSlice update.
+		// Traefik tracks management-api and management-grpc EndpointSlices independently.
 		started := time.Now()
 		require.EventuallyWithT(t, func(collect *assert.CollectT) {
 			probeCtx, cancel := context.WithTimeout(ctx, time.Second)
@@ -126,8 +127,12 @@ func TestManagementInPlace(t *testing.T) {
 			if assert.NoError(collect, err) {
 				assert.Equal(collect, stockKey, key)
 			}
+			status, err := instance.GetStatus(probeCtx)
+			if assert.NoError(collect, err) {
+				assert.Equal(collect, stage == "seed", status.SetupRequired, "unexpected stock setup state")
+			}
 		}, 10*time.Second, 200*time.Millisecond, "Traefik must serve stock Management during %s", stage)
-		t.Logf("stock Management gRPC reached through Traefik after %s during %s", time.Since(started).Round(time.Millisecond), stage)
+		t.Logf("stock Management gRPC and HTTP reached through Traefik after %s during %s", time.Since(started).Round(time.Millisecond), stage)
 	} else {
 		_, err := publicKey(ctx, edge)
 		require.NoError(t, err, "Management gRPC through Traefik")
@@ -136,7 +141,7 @@ func TestManagementInPlace(t *testing.T) {
 	data := fixture{Peers: make(map[string]string)}
 	if stage == "seed" {
 		create, days := true, 1
-		result, err := rest.NewWithOptions(rest.WithManagementURL(stable)).Instance.Setup(ctx, api.PostApiSetupJSONRequestBody{
+		result, err := instance.Setup(ctx, api.PostApiSetupJSONRequestBody{
 			Email: labEmail, Password: labPassword, Name: "Local HA test", CreatePat: &create, PatExpireIn: &days,
 		})
 		require.NoError(t, err)
