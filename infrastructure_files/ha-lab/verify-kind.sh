@@ -192,7 +192,12 @@ for resource in deployment/edge statefulset/signal statefulset/relay; do
     k rollout status "$resource" --timeout=180s
 done
 echo "Seeding with $stock_image"
-k set image --local -f "$lab/stock.yaml" "management=$stock_image" -o yaml | k apply -f -
+if [ "$stock_version" = 0.85.2 ]; then
+    # kubectl set image --local emits nothing when the image is unchanged.
+    k apply -f "$lab/stock.yaml"
+else
+    k set image --local -f "$lab/stock.yaml" "management=$stock_image" -o yaml | k apply -f -
+fi
 k rollout status deployment/stock --timeout=180s
 forward NB_HA_MANAGEMENT_A deployment/stock 8080
 forward NB_HA_EDGE deployment/edge 8080
