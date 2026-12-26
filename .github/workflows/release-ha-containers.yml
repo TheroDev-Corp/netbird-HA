@@ -175,7 +175,7 @@ jobs:
       - name: Test QUIC control stream and legacy fallback
         if: matrix.store == ''
         run: |
-          go test -race -count=1 -run 'Test(Client_.*(QUIC|ControlStream)|Conn_ControlMessageSurvivesPacketLoss)' \
+          go test -tags=devcert -race -count=1 -v -run 'Test(Client_.*(QUIC|ControlStream)|Conn_(ControlMessageSurvivesPacketLoss|ServerAllowsNoStream))' \
             ./shared/relay/client ./shared/relay/client/dialer/quic
       - name: Check rendered MCP discovery routes
         if: matrix.store == ''

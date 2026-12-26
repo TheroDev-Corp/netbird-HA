@@ -220,30 +220,58 @@ func TestConn_ServerClosingStreamEndsConnection(t *testing.T) {
 // A server that negotiates the control stream but lets the client open no
 // stream fails the dial, so another transport can be used instead.
 func TestConn_ServerAllowsNoStream(t *testing.T) {
-	ln := listenTestServer(t, -1, quictls.NBalpnCtrl, quictls.NBalpn)
+	// The client can close before Listener.Accept returns a session. Observe
+	// the server's connection context from the start of the handshake.
+	closed := make(chan error, 1)
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = socket.Close() })
+	transport := &quic.Transport{
+		Conn: socket,
+		ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
+			context.AfterFunc(ctx, func() { closed <- context.Cause(ctx) })
+			return ctx, nil
+		},
+	}
+	t.Cleanup(func() { _ = transport.Close() })
 
-	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	tlsConf, err := quictls.ServerQUICTLSConfig(nil)
+	require.NoError(t, err)
+	tlsConf.NextProtos = []string{quictls.NBalpnCtrl, quictls.NBalpn}
+	ln, err := transport.Listen(tlsConf, &quic.Config{
+		EnableDatagrams:       true,
+		InitialPacketSize:     nbRelay.QUICInitialPacketSize,
+		MaxIncomingStreams:    -1,
+		MaxIncomingUniStreams: -1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), testWait)
 	defer cancel()
-
-	accepted := make(chan *quic.Conn, 1)
-	go func() {
-		session, err := ln.Accept(ctx)
-		if err != nil {
-			return
-		}
-		accepted <- session
-	}()
-
 	conn, err := (Dialer{}).Dial(ctx, "rel://"+ln.Addr().String(), "")
-	require.Error(t, err, "a connection without the control stream must not be returned")
-	assert.Nil(t, conn, "no connection may be returned with the error")
+	var limit *quic.StreamLimitReachedError
+	require.ErrorAs(t, err, &limit, "the server must refuse the control stream")
+	require.Nil(t, conn, "no connection may be returned with the error")
 
 	select {
-	case session := <-accepted:
-		t.Cleanup(func() { _ = session.CloseWithError(0, "test done") })
-		requireSessionClosed(t, session)
+	case cause := <-closed:
+		// Before handshake confirmation QUIC carries an application close as
+		// a transport close with the APPLICATION_ERROR code.
+		var appErr *quic.ApplicationError
+		var transportErr *quic.TransportError
+		switch {
+		case errors.As(cause, &appErr):
+			require.True(t, appErr.Remote)
+			require.Zero(t, appErr.ErrorCode)
+		case errors.As(cause, &transportErr):
+			require.True(t, transportErr.Remote)
+			require.Equal(t, quic.ApplicationErrorErrorCode, transportErr.ErrorCode)
+		default:
+			t.Fatalf("unexpected connection close: %v", cause)
+		}
 	case <-ctx.Done():
-		t.Fatal("the test server did not accept the connection")
+		t.Fatal("the server did not observe the client closing the connection")
 	}
 }
 
