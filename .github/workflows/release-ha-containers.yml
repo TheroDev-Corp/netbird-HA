@@ -160,6 +160,9 @@ jobs:
             ./management/internals/controllers/network_map/... \
             ./management/internals/server/... \
             ./management/internals/shared/grpc/... \
+            ./management/internals/modules/exitnodes/... \
+            ./management/internals/modules/peers/... \
+            ./shared/management/networkmap/... \
             ./management/internals/modules/mcpapi/... \
             ./management/server/instance/... \
             | go run ./tools/gotestsummary
@@ -169,6 +172,11 @@ jobs:
           set -o pipefail
           go test -json -race -timeout 12m ./combined/... ./signal/... ./shared/signal/... ./relay/... \
             | go run ./tools/gotestsummary
+      - name: Test QUIC control stream and legacy fallback
+        if: matrix.store == ''
+        run: |
+          go test -tags=devcert -race -count=1 -v -run 'Test(Client_.*(QUIC|ControlStream)|Conn_(ControlMessageSurvivesPacketLoss|ServerAllowsNoStream))' \
+            ./shared/relay/client ./shared/relay/client/dialer/quic
       - name: Check rendered MCP discovery routes
         if: matrix.store == ''
         run: go test -tags=integration -count=1 -v ./infrastructure_files/ha-lab/chart

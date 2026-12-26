@@ -2130,9 +2130,10 @@ func TestEmbeddedProxyConnectionAndDNSRevision(t *testing.T) {
 			t.Helper()
 			account, err := s.GetAccount(ctx, accountID)
 			require.NoError(t, err)
-			zones := account.SynthesizePrivateServiceZones(observer)
+			validated := map[string]struct{}{observer: {}, peerID: {}}
+			networkMap := account.GetPeerNetworkMapFromComponents(ctx, observer, "netbird.test", nil, validated, nil, nil, nil, nil)
 			var addresses []string
-			for _, zone := range zones {
+			for _, zone := range networkMap.DNSConfig.CustomZones {
 				for _, record := range zone.Records {
 					if record.Name == "app."+cluster+"." {
 						addresses = append(addresses, record.RData)
