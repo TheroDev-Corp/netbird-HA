@@ -35,6 +35,7 @@ redis:
   resources:
     requests: {cpu: 100m, memory: 1Gi}
     limits: {memory: 3Gi}
+  podAnnotations: {}
 
 management:
   replicas: 2
@@ -60,6 +61,7 @@ management:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 1Gi}
   drainSeconds: 5
+  podAnnotations: {}
 
 signal:
   replicas: 2
@@ -75,6 +77,7 @@ signal:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {memory: 256Mi}
   drainSeconds: 5
+  podAnnotations: {}
 
 relay:
   image:
@@ -95,12 +98,19 @@ relay:
   resources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {memory: 512Mi}
+  podAnnotations: {}
 
 traefik:
   enabled: false
   entryPoints: [websecure]
   tlsSecretName: ""
   annotations: {}
+
+metrics:
+  # Emit prometheus.io/* scrape annotations on Management, Signal and Relay pods.
+  # All three binaries serve Prometheus metrics on /metrics at metrics.port.
+  enabled: true
+  port: 9090
 
 # PDBs cover voluntary eviction of Management and Signal.
 podDisruptionBudget: true

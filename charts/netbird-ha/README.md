@@ -295,6 +295,24 @@ PostgreSQL schema creation before the second starts. Signal uses a rolling
 Deployment. Both workloads have an endpoint-drain window. Existing overlay
 connections can outlive a control-plane reconnect. The one-node lab does not establish a multi-host recovery time.
 
+## Metrics and pod annotations
+
+By default (`metrics.enabled: true`, `metrics.port: 9090`), the chart declares a
+`metrics` container port on the Management, Signal and Relay workloads and emits
+standard `prometheus.io/scrape: "true"`, `prometheus.io/port`, and
+`prometheus.io/path: "/metrics"` pod annotations for annotation-based scrapers
+such as Prometheus or VictoriaMetrics `vmagent`. Set `metrics.enabled: false` to
+omit the `prometheus.io/*` annotations while keeping the container port
+declared, or override `metrics.port` to change the listening port across all
+three components.
+
+Per-component `podAnnotations` maps are supported under
+`management.podAnnotations`, `signal.podAnnotations`, `relay.podAnnotations`
+and `redis.podAnnotations`. On Management, the chart-computed
+`checksum/config` annotation is always preserved. Bundled Redis does not emit
+`prometheus.io/*` annotations because it does not serve a Prometheus `/metrics`
+endpoint.
+
 ## Container release
 
 NetBird HA CI runs Go lint and control-plane tests on Linux. Full CI runs

@@ -32,6 +32,7 @@ data:
   config.yaml: |
     server:
       listenAddress: ":8080"
+      metricsPort: {{ include "netbird-ha.metricsPort" . }}
       exposedAddress: {{ $url | quote }}
       dataDir: "/var/lib/netbird"
       disableAnonymousMetrics: true
