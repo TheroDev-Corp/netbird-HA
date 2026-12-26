@@ -1,5 +1,6 @@
 {{- $name := include "netbird-ha.name" . }}
 {{- $redis := .Values.redis | default dict }}
+{{- $metricsPort := include "netbird-ha.metricsPort" . }}
 {{- range $component := list "management" "signal" }}
 {{- $cfg := index $.Values $component }}
 {{- if $.Values.singleton }}
@@ -37,9 +38,13 @@ spec:
     metadata:
       labels:
         {{- include "netbird-ha.selector" $workload | nindent 8 }}
+      {{- $extraAnnotations := dict }}
       {{- if $management }}
+      {{- $_ := set $extraAnnotations "checksum/config" (include (print $.Template.BasePath "/config.yaml") $ | sha256sum) }}
+      {{- end }}
+      {{- with (include "netbird-ha.podAnnotations" (dict "root" $ "includeMetrics" true "user" $cfg.podAnnotations "extra" $extraAnnotations)) }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") $ | sha256sum }}
+        {{- . | nindent 8 }}
       {{- end }}
     spec:
       automountServiceAccountToken: false
@@ -107,12 +112,13 @@ spec:
           {{- if $management }}
           args: [--config, /etc/netbird/config.yaml]
           {{- else }}
-          args: [run, --port, "10000", --log-file, console]
+          args: [run, --port, "10000", --metrics-port, {{ $metricsPort | quote }}, --log-file, console]
           {{- end }}
           securityContext:
             {{- include "netbird-ha.containerSecurity" $ | nindent 12 }}
           ports:
             - {name: http, containerPort: {{ $port }}}
+            - {name: metrics, containerPort: {{ $metricsPort }}}
           startupProbe:
             tcpSocket: {port: http}
             periodSeconds: 2

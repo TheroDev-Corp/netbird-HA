@@ -32,6 +32,10 @@ spec:
     metadata:
       labels:
         {{- include "netbird-ha.selector" $workload | nindent 8 }}
+      {{- with (include "netbird-ha.podAnnotations" (dict "root" . "includeMetrics" false "user" $cfg.podAnnotations)) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       securityContext:

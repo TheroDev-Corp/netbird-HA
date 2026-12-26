@@ -87,3 +87,35 @@ if [ "${#REDISCLI_AUTH}" -lt 32 ]; then
   exit 1
 fi
 {{- end -}}
+
+{{- define "netbird-ha.metricsPort" -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- $port := int (default 9090 $metrics.port) -}}
+{{- if or (lt $port 1) (gt $port 65535) -}}
+{{- fail "metrics.port must be between 1 and 65535" -}}
+{{- end -}}
+{{- $port -}}
+{{- end -}}
+
+{{- define "netbird-ha.podAnnotations" -}}
+{{- $annotations := dict -}}
+{{- $metrics := .root.Values.metrics | default dict -}}
+{{- $metricsEnabled := true -}}
+{{- if hasKey $metrics "enabled" -}}
+{{- $metricsEnabled = $metrics.enabled -}}
+{{- end -}}
+{{- if and .includeMetrics $metricsEnabled -}}
+{{- $_ := set $annotations "prometheus.io/scrape" "true" -}}
+{{- $_ := set $annotations "prometheus.io/port" (include "netbird-ha.metricsPort" .root) -}}
+{{- $_ := set $annotations "prometheus.io/path" "/metrics" -}}
+{{- end -}}
+{{- if .user -}}
+{{- $annotations = mergeOverwrite $annotations (deepCopy .user) -}}
+{{- end -}}
+{{- if .extra -}}
+{{- $annotations = mergeOverwrite $annotations (deepCopy .extra) -}}
+{{- end -}}
+{{- if $annotations -}}
+{{- toYaml $annotations -}}
+{{- end -}}
+{{- end -}}
