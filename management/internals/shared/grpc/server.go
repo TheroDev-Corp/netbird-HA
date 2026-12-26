@@ -392,8 +392,8 @@ func (s *Server) Sync(req *proto.EncryptedMessage, srv proto.ManagementService_S
 		TrackHASyncSession(string, string, int64, uint64, int64, chan *network_map.UpdateMessage)
 	}); ok {
 		var serial uint64
-		if netMap != nil && netMap.Network != nil {
-			serial = netMap.Network.CurrentSerial()
+		if nmapData != nil && nmapData.Network != nil {
+			serial = nmapData.Network.CurrentSerial()
 		}
 		tracker.TrackHASyncSession(accountID, peer.ID, syncStart.UnixNano(), serial, dnsFwdPort, updates)
 	}

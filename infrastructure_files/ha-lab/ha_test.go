@@ -25,6 +25,7 @@ import (
 )
 
 type fixture struct {
+	LegacyRoute        api.Route
 	PAT                string
 	SetupKey           string
 	Peers              map[string]string
@@ -72,7 +73,7 @@ func enroll(ctx context.Context, c mgmt.ManagementServiceClient, privateKey wgty
 func enrollWithServerKey(ctx context.Context, c mgmt.ManagementServiceClient, pub, privateKey wgtypes.Key, hostname, setupKey string) error {
 	body, err := encryption.EncryptMessage(pub, privateKey, &mgmt.LoginRequest{
 		SetupKey: setupKey,
-		Meta:     &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.85.2"},
+		Meta:     &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.86.0"},
 	})
 	if err != nil {
 		return err
@@ -147,11 +148,17 @@ func TestManagementInPlace(t *testing.T) {
 		require.NoError(t, json.Unmarshal(raw, &data))
 	}
 	apiClient := rest.New(stable, data.PAT)
+	if stage == "active" || stage == "post-rollout" || stage == "rollback" {
+		route, err := apiClient.Routes.Get(ctx, data.LegacyRoute.Id)
+		require.NoError(t, err)
+		require.Equal(t, data.LegacyRoute, *route, "stock default route changed during %s", stage)
+	}
 	switch stage {
 	case "seed":
 		data.SetupKey = createKey(t, ctx, apiClient, "reusable")
 		require.NoError(t, enroll(ctx, a, newPeerKey(t), "ha-stock-peer", data.SetupKey))
 		data.Peers["ha-stock-peer"] = peerIdentity(t, ctx, apiClient, "ha-stock-peer")
+		data.LegacyRoute = seedLegacyRoute(t, ctx, apiClient)
 	case "active":
 		b := mgmt.NewManagementServiceClient(conn(t, config(t, "NB_HA_MANAGEMENT_B")))
 		keyA, err := publicKey(ctx, a)
@@ -221,31 +228,12 @@ func testPolicyFanout(t *testing.T, ctx context.Context, a, b mgmt.ManagementSer
 	require.NoError(t, enroll(ctx, a, watcher, "ha-active-watcher", watcherKey.Key))
 	require.NoError(t, enroll(ctx, b, target, "ha-active-target", setupKey))
 
-	open := func(streamCtx context.Context, c mgmt.ManagementServiceClient, privateKey wgtypes.Key, hostname string) (wgtypes.Key, mgmt.ManagementService_SyncClient) {
-		t.Helper()
-		serverKey, err := publicKey(streamCtx, c)
-		require.NoError(t, err)
-		req, err := encryption.EncryptMessage(serverKey, privateKey, &mgmt.SyncRequest{
-			Meta: &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.85.2"},
-		})
-		require.NoError(t, err)
-		stream, err := c.Sync(streamCtx, &mgmt.EncryptedMessage{WgPubKey: privateKey.PublicKey().String(), Body: req})
-		require.NoError(t, err)
-		return serverKey, stream
-	}
 	bCtx, closeB := context.WithCancel(ctx)
 	defer closeB()
-	serverKey, stream := open(bCtx, b, watcher, "ha-active-watcher")
-	read := func() *mgmt.NetworkMap {
-		t.Helper()
-		msg, err := stream.Recv()
-		require.NoError(t, err)
-		response := new(mgmt.SyncResponse)
-		require.NoError(t, encryption.DecryptMessage(serverKey, watcher, msg.GetBody(), response))
-		return response.GetNetworkMap()
-	}
+	serverKey, stream := openSync(t, bCtx, b, watcher, "ha-active-watcher")
+
 	targetKey := target.PublicKey().String()
-	current := read()
+	current := readSync(t, stream, serverKey, watcher)
 	require.True(t, includesPeer(current, targetKey), "default policy must allow the target")
 	policies, err := apiClient.Policies.List(ctx)
 	require.NoError(t, err)
@@ -267,7 +255,7 @@ func testPolicyFanout(t *testing.T, ctx context.Context, a, b mgmt.ManagementSer
 		_, err := apiClient.Policies.Update(ctx, *policies[0].Id, policy)
 		require.NoError(t, err)
 		for {
-			next := read()
+			next := readSync(t, stream, serverKey, watcher)
 			if next != nil && next.GetSerial() > current.GetSerial() && includesPeer(next, targetKey) == enabled {
 				current = next
 				return
@@ -294,7 +282,7 @@ func testPolicyFanout(t *testing.T, ctx context.Context, a, b mgmt.ManagementSer
 
 	// Opening a newer stream on A supersedes B. Ending B must not mark the peer
 	// offline in the shared liveness table.
-	_, newer := open(ctx, a, watcher, "ha-active-watcher")
+	_, newer := openSync(t, ctx, a, watcher, "ha-active-watcher")
 	_, err = newer.Recv()
 	require.NoError(t, err)
 	for {
@@ -309,7 +297,7 @@ func testPolicyFanout(t *testing.T, ctx context.Context, a, b mgmt.ManagementSer
 	const removedHost = "ha-deleted-while-connected"
 	removed := newPeerKey(t)
 	require.NoError(t, enroll(ctx, a, removed, removedHost, setupKey))
-	deletedServerKey, deleted := open(ctx, b, removed, removedHost)
+	deletedServerKey, deleted := openSync(t, ctx, b, removed, removedHost)
 	message, err := deleted.Recv()
 	require.NoError(t, err)
 	initial := new(mgmt.SyncResponse)
@@ -400,4 +388,26 @@ func TestSignalAcrossPods(t *testing.T) {
 	msg, err = current.Recv()
 	require.NoError(t, err)
 	require.Equal(t, "via-traefik", string(msg.GetBody()))
+}
+
+func openSync(t *testing.T, streamCtx context.Context, c mgmt.ManagementServiceClient, privateKey wgtypes.Key, hostname string) (wgtypes.Key, mgmt.ManagementService_SyncClient) {
+	t.Helper()
+	serverKey, err := publicKey(streamCtx, c)
+	require.NoError(t, err)
+	req, err := encryption.EncryptMessage(serverKey, privateKey, &mgmt.SyncRequest{
+		Meta: &mgmt.PeerSystemMeta{Hostname: hostname, GoOS: "linux", NetbirdVersion: "0.86.0"},
+	})
+	require.NoError(t, err)
+	stream, err := c.Sync(streamCtx, &mgmt.EncryptedMessage{WgPubKey: privateKey.PublicKey().String(), Body: req})
+	require.NoError(t, err)
+	return serverKey, stream
+}
+
+func readSync(t *testing.T, stream mgmt.ManagementService_SyncClient, serverKey, watcher wgtypes.Key) *mgmt.NetworkMap {
+	t.Helper()
+	msg, err := stream.Recv()
+	require.NoError(t, err)
+	response := new(mgmt.SyncResponse)
+	require.NoError(t, encryption.DecryptMessage(serverKey, watcher, msg.GetBody(), response))
+	return response.GetNetworkMap()
 }

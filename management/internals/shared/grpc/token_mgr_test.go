@@ -559,3 +559,30 @@ func validateMAC(t *testing.T, algo func() hash.Hash, username string, actualMAC
 		t.Errorf("expected password MAC to be %s. got %s", expectedMAC, decodedMAC)
 	}
 }
+
+func TestSharedWireGuardKeyWithPeerAuth(t *testing.T) {
+	shared, err := wgtypes.GeneratePrivateKey()
+	require.NoError(t, err)
+	keyFile, _ := writePeerAuthSigningKey(t)
+	for _, tc := range []struct {
+		name  string
+		relay *config.Relay
+		want  time.Duration
+	}{
+		{"signal only", nil, defaultDuration},
+		{"short relay TTL", &config.Relay{Secret: peerAuthTestSecret, CredentialsTTL: util.Duration{Duration: time.Second}}, minCredentialsTTL},
+		{"custom relay TTL", &config.Relay{Secret: peerAuthTestSecret, CredentialsTTL: util.Duration{Duration: time.Hour}}, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, err := NewTimeBasedAuthSecretsManager(nil, nil, tc.relay, nil, nil,
+				WithWireGuardKey(shared), WithPeerAuth(config.PeerAuth{SigningKeyFile: keyFile}))
+			require.NoError(t, err)
+			key, err := mgr.GetWGKey()
+			require.NoError(t, err)
+			assert.Equal(t, shared.PublicKey(), key.PublicKey())
+			require.NotNil(t, mgr.peerAuth)
+			assert.Equal(t, tc.want, mgr.relayTTL)
+			assert.Equal(t, tc.want, mgr.peerAuth.ttl)
+		})
+	}
+}

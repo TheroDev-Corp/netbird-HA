@@ -160,6 +160,9 @@ jobs:
             ./management/internals/controllers/network_map/... \
             ./management/internals/server/... \
             ./management/internals/shared/grpc/... \
+            ./management/internals/modules/exitnodes/... \
+            ./management/internals/modules/peers/... \
+            ./shared/management/networkmap/... \
             ./management/internals/modules/mcpapi/... \
             ./management/server/instance/... \
             | go run ./tools/gotestsummary
@@ -168,6 +171,7 @@ jobs:
         run: |
           set -o pipefail
           go test -json -race -timeout 12m ./combined/... ./signal/... ./shared/signal/... ./relay/... \
+            ./shared/relay/client ./shared/relay/client/dialer/quic \
             | go run ./tools/gotestsummary
       - name: Check rendered MCP discovery routes
         if: matrix.store == ''

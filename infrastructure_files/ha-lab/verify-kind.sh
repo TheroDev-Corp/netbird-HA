@@ -4,6 +4,12 @@ set -eu
 cd "$(dirname "$0")/../.."
 lab=infrastructure_files/ha-lab
 namespace=netbird-ha-lab
+stock_version=${NB_HA_STOCK_VERSION:-0.85.2}
+case "$stock_version" in
+    0.85.2|0.86.0) ;;
+    *) echo 'Expected NB_HA_STOCK_VERSION=0.85.2 or 0.86.0' >&2; exit 1 ;;
+esac
+stock_image="ghcr.io/netbirdio/netbird-server:$stock_version"
 : "${KUBECONFIG:?set KUBECONFIG to the isolated local kind kubeconfig}"
 test "$(kubectl config current-context)" = kind-netbird-ha || {
     echo 'Expected the isolated kind-netbird-ha context' >&2
@@ -185,7 +191,8 @@ k apply -f "$lab/control-plane.yaml" -f "$lab/edge.yaml"
 for resource in deployment/edge statefulset/signal statefulset/relay; do
     k rollout status "$resource" --timeout=180s
 done
-k apply -f "$lab/stock.yaml"
+echo "Seeding with $stock_image"
+k set image --local -f "$lab/stock.yaml" "management=$stock_image" -o yaml | k apply -f -
 k rollout status deployment/stock --timeout=180s
 forward NB_HA_MANAGEMENT_A deployment/stock 8080
 forward NB_HA_EDGE deployment/edge 8080
@@ -230,6 +237,7 @@ cleanup_forwards
 
 k scale statefulset/management --replicas=0
 k wait --for=delete pod -l app=management --timeout=60s
+echo "Rolling back to $stock_image on the same PostgreSQL database"
 k scale deployment/stock --replicas=1
 k rollout status deployment/stock --timeout=180s
 forward NB_HA_EDGE deployment/edge 8080
